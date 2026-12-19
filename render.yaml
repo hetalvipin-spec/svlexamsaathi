@@ -1,0 +1,39 @@
+services:
+  - type: web
+    name: svlexamsaathi
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      # Paste your forever-free PostgreSQL DATABASE_URL (e.g. Neon.tech Free Tier) in Render Dashboard -> Environment
+      - key: DATABASE_URL
+        sync: false
+      # Email OTP settings (set values in Render Dashboard; use Brevo/Resend/Webhook over HTTPS on Render Free tier)
+      - key: EMAIL_OTP_PROVIDER
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_WEBHOOK_URL
+        sync: false
+      - key: EMAIL_WEBHOOK_KEY
+        sync: false
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: OTP_FRONT_NOTICE
+        sync: false
+      - key: SVLEXAMSAATHI_SYNC_SECRET
+        sync: false
