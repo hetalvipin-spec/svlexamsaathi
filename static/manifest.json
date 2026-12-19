@@ -1,0 +1,17 @@
+{
+  "name": "svlexamsaathi — Mock Tests & Competitive Exam Prep",
+  "short_name": "svlexamsaathi",
+  "description": "Multilingual (English, Hindi & Gujarati) Mock Test, Photo Recognition & Competitive/School Exam preparation app.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafd",
+  "theme_color": "#4f46e5",
+  "icons": [
+    {
+      "src": "/assets/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
