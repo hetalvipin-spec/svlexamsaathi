@@ -311,23 +311,27 @@ def dispatch_email_otp(email_address: str, otp_code: str, purpose: str, cfg) -> 
 
     if provider == "webhook" and webhook_url:
         headers = {"Content-Type": "application/json"}
+        payload_body = {
+            "to": email_address,
+            "email": email_address,
+            "from": email_from,
+            "subject": subject,
+            "text": text_body,
+            "html": html_body,
+            "otp_code": otp_code,
+            "purpose": purpose,
+            "ttl_minutes": OTP_TTL_MINUTES,
+        }
         if webhook_key:
-            headers["Authorization"] = f"Bearer {webhook_key}"
+            payload_body["secret"] = webhook_key
+            if "script.google.com" not in webhook_url.lower():
+                headers["Authorization"] = f"Bearer {webhook_key}"
         _post_json_checked(
             webhook_url,
-            {
-                "to": email_address,
-                "email": email_address,
-                "from": email_from,
-                "subject": subject,
-                "text": text_body,
-                "html": html_body,
-                "otp_code": otp_code,
-                "purpose": purpose,
-                "ttl_minutes": OTP_TTL_MINUTES,
-            },
+            payload_body,
             headers,
             "Email Webhook",
+            timeout=15,
         )
         return "webhook"
 
