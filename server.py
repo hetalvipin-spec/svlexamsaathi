@@ -56,6 +56,8 @@ from sync_engine import (
 from validators import (
     ValidationError,
     _clean_str,
+    merge_grades,
+    parse_grades,
     validate_email,
     validate_mock_start_payload,
     validate_mobile_number,
@@ -82,6 +84,16 @@ def _format_dt(val) -> str | None:
     if isinstance(val, datetime):
         return val.isoformat()
     return str(val)
+
+
+def _grade_match_sql(col: str, target_grade: str) -> tuple[str, list[str]]:
+    """Build a dialect-safe SQL predicate matching target_grade as an exact comma-separated token."""
+    t = " ".join(str(target_grade or "").strip().split()).lower()
+    norm_expr = f"LOWER(REPLACE({col}, ', ', ','))"
+    return (
+        f"({norm_expr} = ? OR {norm_expr} LIKE ? OR {norm_expr} LIKE ? OR {norm_expr} LIKE ?)",
+        [t, f"{t},%", f"%,{t},%", f"%,{t}"],
+    )
 
 
 def _effective_class_lock(user: dict | None) -> str | None:
@@ -271,6 +283,7 @@ def _serialize_question(row: dict, include_answers: bool = True) -> dict:
         "exam_name": row["exam_name"],
         "state_name": row.get("state_name") or "All",
         "grade": row["grade"],
+        "grades": parse_grades(row["grade"] or "All", max_classes=100) or ["All"],
         "stream": row.get("stream") or "All",
         "subject": row["subject"],
         "topic": row["topic"],
@@ -629,8 +642,9 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         where_sql = "WHERE status = 'verified'"
         params: list = []
         if class_lock:
-            where_sql += " AND grade = ?"
-            params.append(class_lock)
+            g_sql, g_params = _grade_match_sql("grade", class_lock)
+            where_sql += f" AND {g_sql}"
+            params.extend(g_params)
         rows = conn.execute(
             f"""
             SELECT exam_category, exam_name, state_name, grade, stream, subject, topic, difficulty, qtype,
@@ -646,11 +660,51 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             """,
             params,
         ).fetchall()
+        merged: dict[tuple, dict] = {}
+        class_lock_low = class_lock.lower() if class_lock else ""
         for r in rows:
-            r["has_en"] = bool(r["has_en"])
-            r["has_hi"] = bool(r["has_hi"])
-            r["has_gu"] = bool(r["has_gu"])
-        self._send_json(HTTPStatus.OK, {"items": rows})
+            has_en = bool(r["has_en"])
+            has_hi = bool(r["has_hi"])
+            has_gu = bool(r["has_gu"])
+            cnt = int(r["cnt"])
+            grades = parse_grades(r["grade"] or "All", max_classes=100) or ["All"]
+            for single_grade in grades:
+                if class_lock_low and single_grade.lower() != class_lock_low:
+                    continue
+                bucket_key = (
+                    r["exam_category"],
+                    r["exam_name"],
+                    r["state_name"],
+                    single_grade,
+                    r["stream"],
+                    r["subject"],
+                    r["topic"],
+                    r["difficulty"],
+                    r["qtype"],
+                    has_en,
+                    has_hi,
+                    has_gu,
+                )
+                if bucket_key in merged:
+                    merged[bucket_key]["cnt"] += cnt
+                else:
+                    merged[bucket_key] = {
+                        "exam_category": r["exam_category"],
+                        "exam_name": r["exam_name"],
+                        "state_name": r["state_name"],
+                        "grade": single_grade,
+                        "stream": r["stream"],
+                        "subject": r["subject"],
+                        "topic": r["topic"],
+                        "difficulty": r["difficulty"],
+                        "qtype": r["qtype"],
+                        "has_en": has_en,
+                        "has_hi": has_hi,
+                        "has_gu": has_gu,
+                        "cnt": cnt,
+                    }
+        items = [merged[k] for k in sorted(merged.keys())]
+        self._send_json(HTTPStatus.OK, {"items": items})
 
     def _query_questions(self, conn: DbConnection, qs: dict, forced_scope: str | None = None) -> list[dict] | None:
         scope = (forced_scope or qs.get("scope", ["verified"])[0] or "verified").lower()
@@ -661,8 +715,9 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             where_clauses.append("q.status = 'verified'")
             class_lock = _effective_class_lock(self._current_user(conn))
             if class_lock:
-                where_clauses.append("q.grade = ?")
-                params.append(class_lock)
+                g_sql, g_params = _grade_match_sql("q.grade", class_lock)
+                where_clauses.append(g_sql)
+                params.extend(g_params)
         elif scope == "mine":
             user = self._require_user(conn)
             if not user:
@@ -704,9 +759,14 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             if val and val.lower() != "all":
                 if param_name == "stream":
                     where_clauses.append("(q.stream = ? OR LOWER(q.stream) = 'all')")
+                    params.append(val)
+                elif param_name == "grade":
+                    g_sql, g_params = _grade_match_sql(col_name, val)
+                    where_clauses.append(g_sql)
+                    params.extend(g_params)
                 else:
                     where_clauses.append(f"{col_name} = ?")
-                params.append(val)
+                    params.append(val)
 
         medium = (qs.get("medium", [None])[0] or "").lower()
         if medium == "en":
@@ -806,8 +866,9 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         v_where = "WHERE status = 'verified'"
         v_params: list = []
         if class_lock:
-            v_where += " AND grade = ?"
-            v_params.append(class_lock)
+            g_sql, g_params = _grade_match_sql("grade", class_lock)
+            v_where += f" AND {g_sql}"
+            v_params.extend(g_params)
 
         verified_rows = conn.execute(
             f"SELECT qtype, COUNT(*) AS cnt FROM questions {v_where} GROUP BY qtype",
@@ -1788,6 +1849,30 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
 
         dup_id = self._find_duplicate_question_id(conn, normalized)
         if dup_id is not None:
+            if user["role"] == "admin":
+                dup_row = conn.execute("SELECT id, grade FROM questions WHERE id = ?", (dup_id,)).fetchone()
+                if dup_row is not None:
+                    merged_grade, added_classes, changed = merge_grades(dup_row.get("grade"), normalized["grade"])
+                    if changed:
+                        conn.execute(
+                            "UPDATE questions SET grade = ?, updated_at = ? WHERE id = ?",
+                            (merged_grade, utc_now_str(), dup_id),
+                        )
+                        conn.commit()
+                        updated_row = self._fetch_question_by_id(conn, dup_id)
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "question": _serialize_question(updated_row),
+                                "merged_classes": True,
+                                "added_classes": added_classes,
+                                "message": (
+                                    f"Question #{dup_id} already existed. Added new class(es): "
+                                    f"{', '.join(added_classes)} (now: {merged_grade})."
+                                ),
+                            },
+                        )
+                        return
             self._send_json(
                 HTTPStatus.CONFLICT,
                 {
@@ -2110,12 +2195,16 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         now = utc_now_str()
         inserted = 0
         updated = 0
+        classes_merged = 0
         duplicates_skipped = 0
         errors = list(parse_errors)
         dedup_index = self._build_dedup_index(conn)
+        class_lock = _effective_class_lock(user)
 
         for item in items:
             norm = item["normalized"]
+            if class_lock:
+                norm["grade"] = class_lock
             status = forced_status or item["status"]
             note = item["admin_note"] if user["role"] == "admin" else ""
             verified_by = user["id"] if status != "pending" and user["role"] == "admin" else None
@@ -2181,6 +2270,22 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             else:
                 dup_id = self._find_duplicate_question_id(conn, norm, dedup_index=dedup_index)
                 if dup_id is not None:
+                    if allow_admin_updates:
+                        dup_row = conn.execute("SELECT id, grade FROM questions WHERE id = ?", (dup_id,)).fetchone()
+                        if dup_row is not None:
+                            try:
+                                merged_grade, added_classes, changed = merge_grades(dup_row.get("grade"), norm["grade"])
+                            except ValidationError as exc:
+                                errors.append(f"Row {item['row_num']}: {exc}")
+                                continue
+                            if changed:
+                                conn.execute(
+                                    "UPDATE questions SET grade = ?, updated_at = ? WHERE id = ?",
+                                    (merged_grade, now, dup_id),
+                                )
+                                updated += 1
+                                classes_merged += 1
+                                continue
                     duplicates_skipped += 1
                     errors.append(
                         f"Row {item['row_num']}: Duplicate question — already exists (Question #{dup_id}). Not stored."
@@ -2237,6 +2342,7 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                 "ok": True,
                 "inserted": inserted,
                 "updated": updated,
+                "classes_merged": classes_merged,
                 "duplicates_skipped": duplicates_skipped,
                 "error_count": len(errors),
                 "errors": errors[:25],
@@ -2298,9 +2404,14 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             if val and val.lower() != "all":
                 if key == "stream":
                     where.append("(q.stream = ? OR LOWER(q.stream) = 'all')")
+                    sql_params.append(val)
+                elif key == "grade":
+                    g_sql, g_params = _grade_match_sql(col, val)
+                    where.append(g_sql)
+                    sql_params.extend(g_params)
                 else:
                     where.append(f"{col} = ?")
-                sql_params.append(val)
+                    sql_params.append(val)
 
         rows = conn.execute(
             f"""

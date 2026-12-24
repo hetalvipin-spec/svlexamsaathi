@@ -57,6 +57,8 @@ EXPORT_COLUMNS = [
 
 HEADER_ALIASES = {
     "class": "grade",
+    "classes": "grade",
+    "grades": "grade",
     "class_level": "grade",
     "state": "state_name",
     "exam": "exam_name",
@@ -239,7 +241,7 @@ def _build_workbook(rows: list[list[Any]]) -> bytes:
         ["exam_category", "competitive | school_exam"],
         ["exam_name", "Exam or Board name, e.g. CBSE, GBSE, Patwari, Bank PRO, JEE, NEET, or any custom name."],
         ["state_name", "All | National | Gujarat | Rajasthan | MP | Maharashtra | any state name."],
-        ["grade", "All | Class 5..Class 12 | Graduate (etc.)"],
+        ["grade", "All | single class (e.g. Class 10) | multiple comma-separated classes up to 10 (e.g. Class 8, Class 9, Class 10) | Graduate"],
         ["stream", "All | Science | Commerce | Humanities"],
         ["subject", "math, science, ip, it_402, gk, physics, chemistry, biology, accountancy, english, hindi, gujarati, or any custom subject."],
         ["qtype", "objective | true_false | one_word | fill_blank | matching"],

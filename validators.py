@@ -207,6 +207,110 @@ def _validate_medium_content(qtype: str, raw: dict, medium_label: str) -> dict:
     raise ValidationError(f"Unsupported question type: {qtype}")
 
 
+MAX_CLASSES_PER_QUESTION = 10
+MAX_GRADE_LEN = 255
+
+
+def parse_grades(raw: Any, *, max_classes: int = MAX_CLASSES_PER_QUESTION) -> list[str]:
+    """Parse a single class string, comma/semicolon-separated string, or list into deduplicated class labels."""
+    if raw is None:
+        return []
+    parts: list[str] = []
+    if isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            if item is None:
+                continue
+            s = str(item).strip()
+            if s:
+                parts.extend(p.strip() for p in re.split(r"[,;]+", s) if p.strip())
+    elif isinstance(raw, str):
+        parts = [p.strip() for p in re.split(r"[,;]+", raw.strip()) if p.strip()]
+    else:
+        raise ValidationError("grade must be a string or list of class names.")
+
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for p in parts:
+        p = re.sub(r"\s+", " ", p).strip()
+        if not p:
+            continue
+        if len(p) > 40:
+            raise ValidationError(f"Class name '{p[:25]}...' cannot exceed 40 characters.")
+        low = p.lower()
+        if low == "all":
+            if "all" not in seen:
+                seen.add("all")
+                cleaned.append("All")
+            continue
+        if low not in seen:
+            seen.add(low)
+            cleaned.append(p)
+
+    # If specific classes are provided alongside 'All', keep only the specific classes.
+    specific = [g for g in cleaned if g.lower() != "all"]
+    result = specific if specific else (["All"] if cleaned else [])
+
+    if len(result) > max_classes:
+        raise ValidationError(f"A question can belong to at most {max_classes} classes.")
+
+    joined = ", ".join(result)
+    if len(joined) > MAX_GRADE_LEN:
+        raise ValidationError(f"Combined class names cannot exceed {MAX_GRADE_LEN} characters.")
+    return result
+
+
+def normalize_grade_value(raw: Any, *, default: str = "All", max_classes: int = MAX_CLASSES_PER_QUESTION) -> str:
+    """Normalize a single or multi-class grade value into canonical comma-separated text."""
+    grades = parse_grades(raw, max_classes=max_classes)
+    if not grades:
+        return default
+    return ", ".join(grades)
+
+
+def grade_matches(raw_grade: str | None, target_grade: str | None) -> bool:
+    """Return True if target_grade exactly matches one of the classes assigned to raw_grade."""
+    target = re.sub(r"\s+", " ", str(target_grade or "")).strip().lower()
+    if not target or target == "all":
+        return True
+    try:
+        assigned = parse_grades(raw_grade or "All", max_classes=100)
+    except ValidationError:
+        assigned = [p.strip() for p in re.split(r"[,;]+", str(raw_grade or "")) if p.strip()]
+    return any(g.lower() == target for g in assigned)
+
+
+def merge_grades(
+    existing_grade: str | None,
+    incoming_grade: str | None,
+    *,
+    max_classes: int = MAX_CLASSES_PER_QUESTION,
+) -> tuple[str, list[str], bool]:
+    """Merge incoming class(es) into existing_grade. Returns (merged_str, added_list, changed)."""
+    existing = parse_grades(existing_grade or "All", max_classes=max_classes) or ["All"]
+    incoming = parse_grades(incoming_grade or "All", max_classes=max_classes) or ["All"]
+
+    existing_low = {g.lower() for g in existing}
+    if "all" in existing_low:
+        return "All", [], False
+    if len(incoming) == 1 and incoming[0].lower() == "all":
+        return "All", ["All"], True
+
+    added = [g for g in incoming if g.lower() not in existing_low]
+    if not added:
+        return ", ".join(existing), [], False
+
+    merged = existing + added
+    if len(merged) > max_classes:
+        raise ValidationError(
+            f"Cannot merge classes: a question can belong to at most {max_classes} classes "
+            f"(existing: {len(existing)}, trying to add: {len(added)})."
+        )
+    joined = ", ".join(merged)
+    if len(joined) > MAX_GRADE_LEN:
+        raise ValidationError(f"Combined class names cannot exceed {MAX_GRADE_LEN} characters.")
+    return joined, added, True
+
+
 def validate_question_payload(payload: dict) -> dict:
     """Validate and normalize a submitted or edited question payload (1 mark per question)."""
     if not isinstance(payload, dict):
@@ -219,7 +323,8 @@ def validate_question_payload(payload: dict) -> dict:
     exam_category = normalize_exam_category(payload.get("exam_category", "competitive"), allow_all=False)
     exam_name = _clean_str(payload.get("exam_name", "General GK"), "exam_name", required=True, max_len=80)
     state_name = _clean_str(payload.get("state_name", "All"), "state_name", required=False, max_len=64) or "All"
-    grade = _clean_str(payload.get("grade", "All"), "grade", required=False, max_len=40) or "All"
+    raw_grade = payload.get("grades") if "grades" in payload and payload.get("grades") is not None else payload.get("grade", "All")
+    grade = normalize_grade_value(raw_grade, default="All")
     stream = _clean_str(payload.get("stream", "All"), "stream", required=False, max_len=32) or "All"
 
     raw_subject = _clean_str(payload.get("subject", "gk"), "subject", required=True, max_len=64).lower()

@@ -234,7 +234,7 @@ def _init_mysql_schema(cfg: AppConfig) -> None:
                 exam_category ENUM('competitive', 'school_exam') NOT NULL DEFAULT 'competitive',
                 exam_name VARCHAR(80) NOT NULL,
                 state_name VARCHAR(64) NOT NULL DEFAULT 'All',
-                grade VARCHAR(40) NOT NULL DEFAULT 'All',
+                grade VARCHAR(255) NOT NULL DEFAULT 'All',
                 stream VARCHAR(32) NOT NULL DEFAULT 'All',
                 subject VARCHAR(64) NOT NULL,
                 topic VARCHAR(120) NOT NULL,
@@ -281,7 +281,7 @@ def _init_mysql_schema(cfg: AppConfig) -> None:
                 exam_category VARCHAR(32) NOT NULL DEFAULT 'all',
                 exam_name VARCHAR(80) NOT NULL DEFAULT 'All',
                 state_name VARCHAR(64) NOT NULL DEFAULT 'all',
-                grade VARCHAR(40) NOT NULL DEFAULT 'All',
+                grade VARCHAR(255) NOT NULL DEFAULT 'All',
                 stream VARCHAR(32) NOT NULL DEFAULT 'all',
                 medium VARCHAR(16) NOT NULL DEFAULT 'en',
                 subject VARCHAR(64) NOT NULL DEFAULT 'all',
@@ -430,6 +430,8 @@ def _migrate_mysql_schema(cur, db_name: str) -> None:
         )
     if "state_name" not in q_cols:
         cur.execute("ALTER TABLE questions ADD COLUMN state_name VARCHAR(64) NOT NULL DEFAULT 'All' AFTER exam_name")
+    if "grade" in q_cols and "varchar(255)" not in q_cols.get("grade", "").lower():
+        cur.execute("ALTER TABLE questions MODIFY COLUMN grade VARCHAR(255) NOT NULL DEFAULT 'All'")
     if "stream" not in q_cols:
         cur.execute("ALTER TABLE questions ADD COLUMN stream VARCHAR(32) NOT NULL DEFAULT 'All' AFTER grade")
     if "enum" in q_cols.get("available_mediums", "").lower():
@@ -714,7 +716,7 @@ def _init_postgres_schema(conn: DbConnection) -> None:
             exam_category VARCHAR(24) NOT NULL DEFAULT 'competitive' CHECK (exam_category IN ('competitive', 'school_exam')),
             exam_name VARCHAR(80) NOT NULL,
             state_name VARCHAR(64) NOT NULL DEFAULT 'All',
-            grade VARCHAR(40) NOT NULL DEFAULT 'All',
+            grade VARCHAR(255) NOT NULL DEFAULT 'All',
             stream VARCHAR(32) NOT NULL DEFAULT 'All',
             subject VARCHAR(64) NOT NULL,
             topic VARCHAR(120) NOT NULL,
@@ -823,6 +825,7 @@ def _init_postgres_schema(conn: DbConnection) -> None:
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_sync_uuid ON users(sync_uuid)",
         "ALTER TABLE questions ADD COLUMN IF NOT EXISTS sync_uuid VARCHAR(36)",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_questions_sync_uuid ON questions(sync_uuid)",
+        "ALTER TABLE questions ALTER COLUMN grade TYPE VARCHAR(255)",
     ]
     for stmt in statements:
         conn.execute(stmt)
