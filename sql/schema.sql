@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS users (
     district VARCHAR(80) NOT NULL DEFAULT '',
     state_name VARCHAR(80) NOT NULL DEFAULT '',
     role ENUM('student', 'admin') NOT NULL DEFAULT 'student',
+    user_category ENUM('student', 'teacher') NOT NULL DEFAULT 'student',
+    student_class VARCHAR(40) NOT NULL DEFAULT '',
     is_active TINYINT(1) NOT NULL DEFAULT 1,
     blocked_until DATETIME NULL,
     block_reason VARCHAR(255) NOT NULL DEFAULT '',
