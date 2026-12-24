@@ -64,8 +64,46 @@ window.ExamComponents = (() => {
     "current_affairs"
   ];
 
+  const MAX_CLASSES_PER_QUESTION = 10;
+
+  function parseGrades(raw) {
+    if (!raw) return [];
+    const items = Array.isArray(raw) ? raw : String(raw).split(/[,;]+/);
+    const seen = new Set();
+    const out = [];
+    for (const part of items) {
+      const clean = String(part || "").replace(/\s+/g, " ").trim();
+      if (!clean) continue;
+      const low = clean.toLowerCase();
+      if (low === "all") {
+        if (!seen.has("all")) {
+          seen.add("all");
+          out.push("All");
+        }
+        continue;
+      }
+      if (!seen.has(low)) {
+        seen.add(low);
+        out.push(clean);
+      }
+    }
+    const specific = out.filter((g) => g.toLowerCase() !== "all");
+    return specific.length ? specific : (out.length ? ["All"] : []);
+  }
+
+  function formatGrades(grades) {
+    const clean = parseGrades(grades);
+    return clean.length ? clean.join(", ") : "All";
+  }
+
+  function gradeMatches(rawGrade, targetGrade) {
+    const target = String(targetGrade || "").replace(/\s+/g, " ").trim().toLowerCase();
+    if (!target || target === "all") return true;
+    return parseGrades(rawGrade || "All").some((g) => g.toLowerCase() === target);
+  }
+
   function isSeniorClass(grade) {
-    return grade === "Class 11" || grade === "Class 12";
+    return parseGrades(grade).some((g) => g === "Class 11" || g === "Class 12");
   }
 
   function getSubjectsForCriteria(category, examName, grade, stream) {
@@ -560,23 +598,28 @@ window.ExamComponents = (() => {
   function renderQuestionForm(draft, t, options = {}) {
     const {
       isAdmin = false,
+      allowMultiClass = isAdmin,
+      lockedGrade = "",
       submitLabel = t.submitForReview,
       showAdminPublishToggle = false,
       adminPublishChecked = false,
       extraExams = [],
       extraStates = [],
+      extraGrades = [],
       extraSubjects = [],
       isEdit = Boolean(draft.id)
     } = options;
     const isSchool = draft.exam_category === "school_exam";
     const examSuggestions = [...new Set(extraExams.filter(Boolean))];
     const stateSuggestions = [...new Set(["All", "National", ...COMPETITIVE_STATES, ...extraStates])];
-    const gradeSuggestions = [...new Set(["All", ...SCHOOL_CLASSES, "Graduate", "Postgraduate"])];
+    const selectedGrades = parseGrades(lockedGrade || draft.grade || (isSchool ? "Class 10" : "All"));
+    const selectedSpecific = selectedGrades.filter((g) => g.toLowerCase() !== "all");
+    const gradeSuggestions = [...new Set([...SCHOOL_CLASSES, "Graduate", "Postgraduate", ...extraGrades.filter((g) => g && g.toLowerCase() !== "all"), ...selectedSpecific])];
     const streamSuggestions = ["All", ...SCHOOL_STREAMS];
-    const showStream = isAdmin || (isSchool && isSeniorClass(draft.grade));
+    const showStream = isAdmin || (isSchool && isSeniorClass(lockedGrade || draft.grade));
     const subjOptions = isAdmin
       ? [...new Set([...SUBJECT_LIST, ...extraSubjects])]
-      : getSubjectsForCriteria(draft.exam_category, draft.exam_name, draft.grade, draft.stream);
+      : getSubjectsForCriteria(draft.exam_category, draft.exam_name, lockedGrade || draft.grade, draft.stream);
     if (draft.subject && draft.subject !== "__custom__" && !subjOptions.includes(draft.subject)) {
       subjOptions.unshift(draft.subject);
     }
@@ -599,22 +642,39 @@ window.ExamComponents = (() => {
           </select>
         </div>` : "");
 
-    const gradeFieldHtml = isAdmin
+    const isAllSelected = selectedSpecific.length === 0;
+    const gradeFieldHtml = lockedGrade
       ? `
         <div class="form-group">
           <label class="form-label">${escapeHtml(t.gradeInputLabel)}</label>
-          <input type="text" class="input" list="grade-datalist" data-draft-input="grade" value="${escapeHtml(draft.grade || "All")}" />
-          <datalist id="grade-datalist">
-            ${gradeSuggestions.map((g) => `<option value="${escapeHtml(g)}"></option>`).join("")}
-          </datalist>
+          <input type="text" class="input" value="${escapeHtml(lockedGrade)}" disabled />
         </div>`
-      : (isSchool ? `
+      : (allowMultiClass ? `
+        <div class="form-group" style="grid-column: 1 / -1">
+          <div class="multi-grade-picker">
+            <div class="multi-grade-header">
+              <label class="form-label" style="margin:0">${escapeHtml(t.gradeInputLabel)} (select up to ${MAX_CLASSES_PER_QUESTION})</label>
+              <span class="badge ${selectedSpecific.length >= MAX_CLASSES_PER_QUESTION ? "badge-pending" : "badge-muted"}">${isAllSelected ? "All classes" : `${selectedSpecific.length} / ${MAX_CLASSES_PER_QUESTION} selected`}</span>
+            </div>
+            <div class="multi-grade-chips">
+              <button type="button" class="grade-chip ${isAllSelected ? "active" : ""}" data-draft-grade-toggle="All">All</button>
+              ${gradeSuggestions.map((g) => {
+                const active = selectedSpecific.some((sg) => sg.toLowerCase() === g.toLowerCase());
+                return `<button type="button" class="grade-chip ${active ? "active" : ""}" data-draft-grade-toggle="${escapeHtml(g)}">${active ? "✓ " : ""}${escapeHtml(g)}</button>`;
+              }).join("")}
+            </div>
+            <div class="multi-grade-custom">
+              <input type="text" class="input" id="draft-custom-grade" placeholder="Add custom class (e.g. Class 4, Diploma)" maxlength="40" />
+              <button type="button" class="btn btn-outline btn-sm" data-draft-grade-add="1">+ Add</button>
+            </div>
+          </div>
+        </div>` : (isSchool ? `
         <div class="form-group">
           <label class="form-label">${escapeHtml(t.gradeInputLabel)}</label>
           <select class="select" data-draft-field="grade">
             ${SCHOOL_CLASSES.map((g) => `<option value="${escapeHtml(g)}" ${draft.grade === g ? "selected" : ""}>${escapeHtml(g)}</option>`).join("")}
           </select>
-        </div>` : "");
+        </div>` : ""));
 
     const streamFieldHtml = showStream
       ? (isAdmin ? `
@@ -825,7 +885,7 @@ window.ExamComponents = (() => {
       exam_category: draft.exam_category,
       exam_name: (draft.exam_name || "").trim(),
       state_name: (draft.state_name || "All").trim() || "All",
-      grade: (draft.grade || (isSchool ? "Class 10" : "All")).trim() || "All",
+      grade: formatGrades(draft.grade || (isSchool ? "Class 10" : "All")),
       stream: (draft.stream || "All").trim() || "All",
       subject: resolvedSubject,
       topic: (draft.topic || "").trim(),
@@ -879,6 +939,10 @@ window.ExamComponents = (() => {
     SCHOOL_CLASSES,
     SCHOOL_STREAMS,
     SUBJECT_LIST,
+    MAX_CLASSES_PER_QUESTION,
+    parseGrades,
+    formatGrades,
+    gradeMatches,
     isSeniorClass,
     getSubjectsForCriteria,
     formatSubjectLabel,

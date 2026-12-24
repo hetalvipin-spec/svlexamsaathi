@@ -7,6 +7,10 @@
     SCHOOL_CLASSES,
     SCHOOL_STREAMS,
     SUBJECT_LIST,
+    MAX_CLASSES_PER_QUESTION,
+    parseGrades,
+    formatGrades,
+    gradeMatches,
     isSeniorClass,
     getSubjectsForCriteria,
     formatSubjectLabel,
@@ -785,7 +789,7 @@
       if (!isSchool) {
         if (mc.state_name !== "all" && item.state_name !== mc.state_name) return false;
       } else {
-        if (mc.grade !== "all" && item.grade !== mc.grade) return false;
+        if (mc.grade !== "all" && !gradeMatches(item.grade, mc.grade)) return false;
         if (isSeniorClass(mc.grade) && mc.stream !== "all" && item.stream !== mc.stream && item.stream !== "All") return false;
       }
       if (upToLevel === "scope") return true;
@@ -838,14 +842,14 @@
     if (!isSchool && mc.state_name !== "all" && !stateList.includes(mc.state_name)) mc.state_name = "all";
 
     const classList = orderKnownFirst(
-      getFilteredCatalog("exam").map((x) => x.grade).filter((g) => g && g !== "All"),
+      getFilteredCatalog("exam").flatMap((x) => parseGrades(x.grade)).filter((g) => g && g !== "All"),
       SCHOOL_CLASSES
     );
     if (isSchool && mc.grade !== "all" && !classList.includes(mc.grade)) mc.grade = "all";
 
     const streamList = orderKnownFirst(
       getFilteredCatalog("exam")
-        .filter((x) => mc.grade === "all" || x.grade === mc.grade)
+        .filter((x) => mc.grade === "all" || gradeMatches(x.grade, mc.grade))
         .map((x) => x.stream)
         .filter((sr) => sr && sr !== "All"),
       SCHOOL_STREAMS
@@ -1571,7 +1575,7 @@
     return {
       extraExams: [...new Set(catSource.map((q) => q.exam_name).filter(Boolean))],
       extraStates: [...new Set(catSource.map((q) => q.state_name).filter((s) => s && s !== "All"))],
-      extraGrades: [...new Set(catSource.map((q) => q.grade).filter((g) => g && g !== "All"))],
+      extraGrades: [...new Set(catSource.flatMap((q) => parseGrades(q.grade)).filter((g) => g && g !== "All"))],
       extraStreams: [...new Set(catSource.map((q) => q.stream).filter((sr) => sr && sr !== "All"))],
       extraSubjects: [...new Set(catSource.map((q) => q.subject).filter(Boolean))]
     };
@@ -1590,6 +1594,7 @@
 
   function buildExcelSummaryBanner(res) {
     const parts = [`${res.inserted || 0} added`, `${res.updated || 0} updated`];
+    if (res.classes_merged) parts.push(`${res.classes_merged} class-merged`);
     if (res.duplicates_skipped) parts.push(`${res.duplicates_skipped} duplicate skipped`);
     const otherErr = Math.max(0, (res.error_count || 0) - (res.duplicates_skipped || 0));
     if (otherErr) parts.push(`${otherErr} invalid skipped`);
@@ -1639,6 +1644,8 @@
       <div class="card">
         ${renderQuestionForm(state.submitDraft, tr, {
           isAdmin,
+          allowMultiClass: !classLock,
+          lockedGrade: classLock,
           showAdminPublishToggle: isAdmin,
           adminPublishChecked: isAdmin,
           submitLabel: isAdmin ? tr.verifyPublishBtn : tr.submitForReview,
@@ -1721,7 +1728,7 @@
       if (af.exam_category !== "all" && q.exam_category !== af.exam_category) return false;
       if (af.exam_name !== "all" && q.exam_name !== af.exam_name) return false;
       if (af.state_name !== "all" && (q.state_name || "All") !== af.state_name) return false;
-      if (af.grade !== "all" && (q.grade || "All") !== af.grade) return false;
+      if (af.grade !== "all" && !gradeMatches(q.grade || "All", af.grade)) return false;
       if (af.stream !== "all" && (q.stream || "All") !== af.stream && (q.stream || "All") !== "All") return false;
       if (af.subject !== "all" && q.subject !== af.subject) return false;
       if (af.topic !== "all" && q.topic !== af.topic) return false;
@@ -2083,13 +2090,13 @@
     if (af.state_name !== "all" && !allStateOpts.includes(af.state_name)) af.state_name = "all";
 
     const allGradeOpts = orderKnownFirst(
-      adminExamRows.map((q) => q.grade).filter((g) => g && g !== "All"),
+      adminExamRows.flatMap((q) => parseGrades(q.grade)).filter((g) => g && g !== "All"),
       SCHOOL_CLASSES
     );
     if (af.grade !== "all" && !allGradeOpts.includes(af.grade)) af.grade = "all";
 
     const adminGradeRows = adminExamRows.filter(
-      (q) => (af.state_name === "all" || (q.state_name || "All") === af.state_name) && (af.grade === "all" || (q.grade || "All") === af.grade)
+      (q) => (af.state_name === "all" || (q.state_name || "All") === af.state_name) && (af.grade === "all" || gradeMatches(q.grade || "All", af.grade))
     );
     const allStreamOpts = orderKnownFirst(
       adminGradeRows.map((q) => q.stream).filter((sr) => sr && sr !== "All"),
@@ -2478,7 +2485,9 @@
   function openEditModal(q, isAdminVerifyMode) {
     const tr = t();
     const isAdmin = state.user?.role === "admin";
+    const classLock = getStudentClassLock();
     modalDraft = defaultDraft(q);
+    if (classLock) modalDraft.grade = classLock;
     if (isAdminVerifyMode) {
       modalDraft.status = "verified";
     }
@@ -2491,6 +2500,8 @@
       <div id="modal-form-host">
         ${renderQuestionForm(modalDraft, tr, {
           isAdmin,
+          allowMultiClass: !classLock,
+          lockedGrade: classLock,
           isEdit: true,
           submitLabel: isAdminVerifyMode ? tr.verifyPublishBtn : tr.updateResubmit,
           ...dyn
@@ -2503,6 +2514,8 @@
       const updatedDyn = getDynamicQuestionOptions(modalDraft.exam_category);
       host.innerHTML = renderQuestionForm(modalDraft, tr, {
         isAdmin,
+        allowMultiClass: !classLock,
+        lockedGrade: classLock,
         isEdit: true,
         submitLabel: isAdminVerifyMode ? tr.verifyPublishBtn : tr.updateResubmit,
         ...updatedDyn
@@ -2593,6 +2606,69 @@
 
     container.addEventListener("click", (e) => {
       const draft = getDraft();
+      const gradeChip = e.target.closest("[data-draft-grade-toggle]");
+      if (gradeChip) {
+        const val = gradeChip.getAttribute("data-draft-grade-toggle");
+        const curSpecific = parseGrades(draft.grade).filter((g) => g.toLowerCase() !== "all");
+        if (val === "All") {
+          draft.grade = "All";
+        } else {
+          const existsIdx = curSpecific.findIndex((g) => g.toLowerCase() === val.toLowerCase());
+          if (existsIdx >= 0) {
+            curSpecific.splice(existsIdx, 1);
+            draft.grade = curSpecific.length ? formatGrades(curSpecific) : "All";
+          } else {
+            if (curSpecific.length >= MAX_CLASSES_PER_QUESTION) {
+              showToast(`You can select at most ${MAX_CLASSES_PER_QUESTION} classes for one question.`);
+              return;
+            }
+            curSpecific.push(val);
+            draft.grade = formatGrades(curSpecific);
+            if (isSeniorClass(draft.grade) && (!draft.stream || draft.stream === "All") && state.user?.role !== "admin") {
+              draft.stream = "Science";
+            }
+          }
+        }
+        rerenderForm();
+        return;
+      }
+
+      const addGradeBtn = e.target.closest("[data-draft-grade-add]");
+      if (addGradeBtn) {
+        const customInput = container.querySelector("#draft-custom-grade");
+        const raw = (customInput?.value || "").trim().replace(/\s+/g, " ");
+        if (!raw) {
+          showToast("Enter a class name first.");
+          return;
+        }
+        const incoming = parseGrades(raw);
+        if (!incoming.length || (incoming.length === 1 && incoming[0] === "All")) {
+          draft.grade = "All";
+          if (customInput) customInput.value = "";
+          rerenderForm();
+          return;
+        }
+        const curSpecific = parseGrades(draft.grade).filter((g) => g.toLowerCase() !== "all");
+        for (const item of incoming) {
+          if (item.length > 40) {
+            showToast("Class name cannot exceed 40 characters.");
+            return;
+          }
+          if (curSpecific.some((g) => g.toLowerCase() === item.toLowerCase())) continue;
+          if (curSpecific.length >= MAX_CLASSES_PER_QUESTION) {
+            showToast(`You can select at most ${MAX_CLASSES_PER_QUESTION} classes for one question.`);
+            return;
+          }
+          curSpecific.push(item);
+        }
+        draft.grade = curSpecific.length ? formatGrades(curSpecific) : "All";
+        if (isSeniorClass(draft.grade) && (!draft.stream || draft.stream === "All") && state.user?.role !== "admin") {
+          draft.stream = "Science";
+        }
+        rerenderForm();
+        return;
+      }
+
       const langBtn = e.target.closest("[data-draft-lang]");
       if (langBtn) {
         const code = langBtn.getAttribute("data-draft-lang");
@@ -2625,6 +2701,13 @@
           draft.image_data = "";
           rerenderForm();
         }
+      }
+    });
+
+    container.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target.id === "draft-custom-grade") {
+        e.preventDefault();
+        container.querySelector("[data-draft-grade-add]")?.click();
       }
     });
 
@@ -3687,15 +3770,20 @@
       const chkDirect = document.getElementById("chk-publish-direct");
       if (chkDirect?.checked) payload.publish_immediately = true;
       state.submitBanner = null;
+      let createRes;
       try {
-        await ApiClient.createQuestion(payload);
+        createRes = await ApiClient.createQuestion(payload);
       } catch (err) {
         state.submitBanner = { type: "warn", message: err.message || "Could not save question." };
         renderSubmit();
         throw err;
       }
       state.submitDraft = defaultDraft();
-      showToast(payload.publish_immediately ? tr.verifiedToast : tr.submittedSuccess);
+      if (createRes?.merged_classes && createRes?.message) {
+        showToast(createRes.message);
+      } else {
+        showToast(payload.publish_immediately ? tr.verifiedToast : tr.submittedSuccess);
+      }
       if (state.user?.role === "admin") {
         state.tab = "admin";
         state.adminSubTab = "all";
