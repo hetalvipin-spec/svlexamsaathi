@@ -22,10 +22,15 @@
     compressImageFile
   } = ExamComponents;
 
+  const rawSavedMedium = localStorage.getItem("svlexamsaathi_medium") || localStorage.getItem("examsetu_medium") || "en";
+  const initialMedium = rawSavedMedium === "hi" ? "hi" : "en";
+  if (rawSavedMedium === "gu") localStorage.setItem("svlexamsaathi_medium", "en");
+
   const state = {
-    medium: localStorage.getItem("svlexamsaathi_medium") || localStorage.getItem("examsetu_medium") || "en",
-    bilingual: (localStorage.getItem("svlexamsaathi_bilingual") ?? localStorage.getItem("examsetu_bilingual")) === "true",
+    medium: initialMedium,
     authTab: "login", // 'login' | 'register' | 'reset'
+    regCategory: "student", // 'student' | 'teacher'
+    regClass: "",
     otpChannel: "email", // 'email' | 'mobile'
     otpHint: null,    // { target, channel, purpose, demoOtp, sentVia }
     serverInfo: null, // /api/health metadata
@@ -39,8 +44,19 @@
     adminUsers: [],
     adminUserSearch: "",
     adminUserFilter: "all", // 'all' | 'active' | 'blocked' | 'student' | 'admin'
-    adminSection: "questions", // 'questions' | 'users'
+    adminSection: "questions", // 'questions' | 'users' | 'history'
     adminSubTab: "all",
+    adminHistory: [],
+    adminHistorySummary: null,
+    adminHistoryFilters: {
+      user_id: "all",
+      exam_category: "all",
+      search: ""
+    },
+    historyFilter: {
+      exam_category: "all",
+      search: ""
+    },
     adminFilters: {
       exam_category: "all",
       exam_name: "all",
@@ -56,6 +72,8 @@
     },
     adminExcelBanner: null,
     adminExcelDefaultStatus: "verified",
+    userExcelBanner: null,
+    submitBanner: null,
     mockHistory: [],
     mockSummary: null,
     connError: null,
@@ -90,8 +108,6 @@
     appSubtitle: document.getElementById("app-subtitle"),
     btnMedEn: document.getElementById("btn-med-en"),
     btnMedHi: document.getElementById("btn-med-hi"),
-    btnMedGu: document.getElementById("btn-med-gu"),
-    btnBilingual: document.getElementById("btn-bilingual"),
     btnAccount: document.getElementById("btn-account"),
     userAvatar: document.getElementById("user-avatar"),
     userChipLabel: document.getElementById("user-chip-label"),
@@ -113,6 +129,22 @@
 
   function t() {
     return I18N[state.medium] || I18N.en;
+  }
+
+  function getStudentClassLock(user = state.user) {
+    if (!user) return "";
+    if (user.role === "admin") return "";
+    if ((user.user_category || "student").toLowerCase() === "teacher") return "";
+    const cls = String(user.student_class || "").trim();
+    return cls && cls.toLowerCase() !== "all" ? cls : "";
+  }
+
+  function formatUserCategoryBadge(user) {
+    if (!user) return "";
+    if (user.role === "admin") return "🛡️ ADMIN";
+    if ((user.user_category || "student").toLowerCase() === "teacher") return "👨‍🏫 TEACHER • All Classes";
+    const cls = getStudentClassLock(user);
+    return cls ? `🎓 STUDENT • ${cls}` : "🎓 STUDENT";
   }
 
   function blankInteractionState() {
@@ -263,15 +295,20 @@
         state.mockHistory = histRes.history || [];
         state.mockSummary = histRes.summary || null;
         if (state.user.role === "admin") {
-          const [adminQRes, adminURes] = await Promise.all([
+          const [adminQRes, adminURes, adminHRes] = await Promise.all([
             ApiClient.listQuestions({ scope: "admin_queue", status: "all" }),
-            ApiClient.adminListUsers()
+            ApiClient.adminListUsers(),
+            ApiClient.adminMockHistory()
           ]);
           state.adminQueue = adminQRes.questions || [];
           state.adminUsers = adminURes.users || [];
+          state.adminHistory = adminHRes.history || [];
+          state.adminHistorySummary = adminHRes.summary || null;
         } else {
           state.adminQueue = [];
           state.adminUsers = [];
+          state.adminHistory = [];
+          state.adminHistorySummary = null;
         }
       } else {
         state.myQuestions = [];
@@ -279,6 +316,8 @@
         state.mockSummary = null;
         state.adminQueue = [];
         state.adminUsers = [];
+        state.adminHistory = [];
+        state.adminHistorySummary = null;
       }
     } catch (err) {
       state.connError = err.message || "Cannot reach server.";
@@ -288,22 +327,16 @@
   }
 
   function setMedium(newMed) {
-    state.medium = newMed;
+    const safeMed = newMed === "hi" ? "hi" : "en";
+    state.medium = safeMed;
     if (state.mockConfig.medium !== "all") {
-      state.mockConfig.medium = newMed;
+      state.mockConfig.medium = safeMed;
     }
-    localStorage.setItem("svlexamsaathi_medium", newMed);
+    localStorage.setItem("svlexamsaathi_medium", safeMed);
     localStorage.removeItem("examsetu_medium");
     if (state.user) {
-      ApiClient.updateMe({ preferred_medium: newMed }).catch(() => {});
+      ApiClient.updateMe({ preferred_medium: safeMed }).catch(() => {});
     }
-    render();
-  }
-
-  function toggleBilingual() {
-    state.bilingual = !state.bilingual;
-    localStorage.setItem("svlexamsaathi_bilingual", String(state.bilingual));
-    localStorage.removeItem("examsetu_bilingual");
     render();
   }
 
@@ -313,9 +346,6 @@
     els.appSubtitle.textContent = tr.appSubtitle;
     els.btnMedEn.classList.toggle("active", state.medium === "en");
     els.btnMedHi.classList.toggle("active", state.medium === "hi");
-    els.btnMedGu.classList.toggle("active", state.medium === "gu");
-    els.btnBilingual.classList.toggle("active", state.bilingual);
-    els.btnBilingual.title = tr.bilingualHint;
 
     if (state.user) {
       const initials = (state.user.display_name || state.user.username || "?").charAt(0).toUpperCase();
@@ -331,8 +361,8 @@
     }
 
     if (state.connError) {
-      const retryLbl = state.medium === "hi" ? "पुनः प्रयास" : (state.medium === "gu" ? "ફરી પ્રયાસ" : "Retry");
-      const srvLbl = state.medium === "hi" ? "सर्वर" : (state.medium === "gu" ? "સર્વર" : "Server");
+      const retryLbl = state.medium === "hi" ? "पुनः प्रयास" : "Retry";
+      const srvLbl = state.medium === "hi" ? "सर्वर" : "Server";
       els.connBanner.classList.remove("hidden");
       els.connBanner.innerHTML = `
         <span>⚠️ ${escapeHtml(state.connError)}</span>
@@ -369,6 +399,11 @@
         id: "practice",
         label: tr.navPractice,
         icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>`
+      },
+      {
+        id: "history",
+        label: tr.navHistory || "History",
+        icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>`
       },
       {
         id: "submit",
@@ -416,7 +451,7 @@
   function renderServerConfigBlock() {
     if (!ApiClient.isBundledAppOrigin()) return "";
     const currentUrl = ApiClient.getServerUrl();
-    const lbl = state.medium === "hi" ? "बैकएंड सर्वर URL" : (state.medium === "gu" ? "બેકએન્ડ સર્વર URL" : "Backend Server URL");
+    const lbl = state.medium === "hi" ? "बैकएंड सर्वर URL" : "Backend Server URL";
     const help = "Enter production HTTPS URL or local PC IP (e.g. http://192.168.1.5:8080)";
     const btnLbl = "Save & Connect";
     return `
@@ -524,6 +559,28 @@
       formHtml = `
         ${otpBanner}
         <form id="welcome-register-form">
+          <div class="form-group">
+            <label class="form-label">${escapeHtml(tr.userCategoryLabel || "Designation")}</label>
+            <input type="hidden" name="user_category" id="reg-user-category" value="${escapeHtml(state.regCategory)}" />
+            <div class="cat-card-grid" style="margin-bottom:4px">
+              <button type="button" class="cat-card ${state.regCategory === "student" ? "active" : ""}" data-reg-category="student">
+                <div class="cat-card-title">🎓 ${escapeHtml(tr.catStudent || "Student")}</div>
+                <div class="cat-card-sub">${escapeHtml(tr.studentClassOnlyNote || "Class-specific content")}</div>
+              </button>
+              <button type="button" class="cat-card ${state.regCategory === "teacher" ? "active" : ""}" data-reg-category="teacher">
+                <div class="cat-card-title">👨‍🏫 ${escapeHtml(tr.catTeacher || "Teacher")}</div>
+                <div class="cat-card-sub">${escapeHtml(tr.teacherAllClassesNote || "All classes & content")}</div>
+              </button>
+            </div>
+          </div>
+          <div class="form-group ${state.regCategory === "student" ? "" : "hidden"}" id="reg-class-wrap">
+            <label class="form-label">${escapeHtml(tr.selectClassLabel || "Select Your Class")}</label>
+            <select class="select" id="reg-student-class" name="student_class" ${state.regCategory === "student" ? "required" : ""}>
+              <option value="">${escapeHtml(tr.chooseClassPlaceholder || "-- Select Class --")}</option>
+              ${SCHOOL_CLASSES.map((c) => `<option value="${escapeHtml(c)}" ${state.regClass === c ? "selected" : ""}>${escapeHtml(c)}</option>`).join("")}
+            </select>
+          </div>
+          ${state.regCategory === "teacher" ? `<div class="info-banner" style="margin-bottom:12px">👨‍🏫 ${escapeHtml(tr.teacherAllClassesNote || "Teachers get access to all classes and all exam content.")}</div>` : ""}
           ${renderOtpChannelToggle()}
           ${isEmail ? `
             <div class="form-group">
@@ -582,19 +639,9 @@
               <input type="text" class="input" name="username" required placeholder="rahul_01" />
             </div>
           </div>
-          <div class="form-row-2">
-            <div class="form-group">
-              <label class="form-label">${escapeHtml(tr.preferredMediumLabel)}</label>
-              <select class="select" name="preferred_medium">
-                <option value="en" ${state.medium === "en" ? "selected" : ""}>English</option>
-                <option value="hi" ${state.medium === "hi" ? "selected" : ""}>हिंदी (Hindi)</option>
-                <option value="gu" ${state.medium === "gu" ? "selected" : ""}>ગુજરાતી (Gujarati)</option>
-              </select>
-            </div>
-            <div class="form-group">
-              <label class="form-label">${escapeHtml(tr.passwordLabel)}</label>
-              <input type="password" class="input" name="password" minlength="6" required />
-            </div>
+          <div class="form-group">
+            <label class="form-label">${escapeHtml(tr.passwordLabel)}</label>
+            <input type="password" class="input" name="password" minlength="6" required />
           </div>
           <button type="submit" class="btn btn-emerald btn-block">${escapeHtml(tr.verifyRegisterBtn)}</button>
         </form>`;
@@ -634,32 +681,72 @@
     }
 
     els.main.innerHTML = `
-      <div class="welcome-wrap">
-        <section class="hero-card">
-          <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px">
-            <img src="assets/icon.svg" alt="svlexamsaathi" style="width:46px;height:46px;border-radius:12px;background:#fff" />
-            <div>
-              <h2 style="margin:0">${escapeHtml(tr.welcomeTitle)}</h2>
-              <div style="font-size:0.78rem;opacity:0.9">${totalVerified} ${escapeHtml(tr.statVerified)} • EN / हिंदी / ગુજરાતી</div>
+      <div class="welcome-grid">
+        <div class="welcome-showcase">
+          <section class="hero-card hero-showcase">
+            <div class="hero-brand-row">
+              <img src="assets/icon.svg" alt="svlexamsaathi" class="hero-logo" />
+              <div>
+                <div class="hero-kicker">Smart Exam Companion</div>
+                <h2 class="hero-heading">${escapeHtml(tr.welcomeTitle)}</h2>
+              </div>
+            </div>
+            <p class="hero-desc">${escapeHtml(welcomeDescText)}</p>
+            <div class="hero-stat-pills">
+              <div class="hero-pill"><strong>${totalVerified}+</strong> ${escapeHtml(tr.statVerified)}</div>
+              <div class="hero-pill"><strong>2</strong> EN / हिंदी</div>
+              <div class="hero-pill"><strong>5</strong> Question Formats</div>
+            </div>
+          </section>
+
+          <div class="feature-grid">
+            <div class="feature-tile">
+              <span class="feature-icon">🏆</span>
+              <div>
+                <strong>Competitive &amp; School</strong>
+                <span>Timed mock tests with real marking rules</span>
+              </div>
+            </div>
+            <div class="feature-tile">
+              <span class="feature-icon">📊</span>
+              <div>
+                <strong>Analytics &amp; History</strong>
+                <span>Track scores &amp; review full explanations</span>
+              </div>
+            </div>
+            <div class="feature-tile">
+              <span class="feature-icon">🌐</span>
+              <div>
+                <strong>Bilingual Support</strong>
+                <span>Instant English &amp; Hindi switch</span>
+              </div>
+            </div>
+            <div class="feature-tile">
+              <span class="feature-icon">🛡️</span>
+              <div>
+                <strong>Admin Verified Bank</strong>
+                <span>Quality-checked questions &amp; secure records</span>
+              </div>
             </div>
           </div>
-          <p style="margin-bottom:0">${escapeHtml(welcomeDescText)}</p>
-        </section>
 
-        ${frontNoticeHtml}
+          ${frontNoticeHtml}
+        </div>
 
-        <section class="card">
-          <div class="seg-tabs" style="margin-bottom:14px">
-            <button type="button" class="seg-tab ${state.authTab === "login" ? "active" : ""}" data-auth-tab="login">${escapeHtml(tr.signIn)}</button>
-            <button type="button" class="seg-tab ${state.authTab === "register" ? "active" : ""}" data-auth-tab="register">${escapeHtml(tr.signUp)}</button>
-            <button type="button" class="seg-tab ${state.authTab === "reset" ? "active" : ""}" data-auth-tab="reset">${escapeHtml(tr.resetPwTab)}</button>
-          </div>
-          ${formHtml}
-          ${renderServerConfigBlock()}
-          <div style="margin-top:12px;text-align:center">
-            <a href="privacy-policy.html" target="_blank" style="font-size:0.78rem;color:var(--primary)">${escapeHtml(tr.privacyLink)}</a>
-          </div>
-        </section>
+        <div class="welcome-auth-col">
+          <section class="card auth-card">
+            <div class="seg-tabs" style="margin-bottom:16px">
+              <button type="button" class="seg-tab ${state.authTab === "login" ? "active" : ""}" data-auth-tab="login">${escapeHtml(tr.signIn)}</button>
+              <button type="button" class="seg-tab ${state.authTab === "register" ? "active" : ""}" data-auth-tab="register">${escapeHtml(tr.signUp)}</button>
+              <button type="button" class="seg-tab ${state.authTab === "reset" ? "active" : ""}" data-auth-tab="reset">${escapeHtml(tr.resetPwTab)}</button>
+            </div>
+            ${formHtml}
+            ${renderServerConfigBlock()}
+            <div style="margin-top:14px;text-align:center">
+              <a href="privacy-policy.html" target="_blank" style="font-size:0.78rem;color:var(--primary);text-decoration:none;font-weight:600">${escapeHtml(tr.privacyLink)}</a>
+            </div>
+          </section>
+        </div>
       </div>
     `;
   }
@@ -682,6 +769,11 @@
 
   function getFilteredCatalog(upToLevel) {
     const mc = state.mockConfig;
+    const classLock = getStudentClassLock();
+    if (classLock) {
+      mc.exam_category = "school_exam";
+      mc.grade = classLock;
+    }
     const isSchool = mc.exam_category === "school_exam";
     return state.catalog.filter((item) => {
       if (item.exam_category !== mc.exam_category) return false;
@@ -725,6 +817,11 @@
     const overallPct = state.mockSummary ? `${state.mockSummary.overall_percentage}%` : `${state.stats?.user_stats?.mock_overall_percentage ?? 0}%`;
 
     const mc = state.mockConfig;
+    const classLock = getStudentClassLock();
+    if (classLock) {
+      mc.exam_category = "school_exam";
+      mc.grade = classLock;
+    }
     const isSchool = mc.exam_category === "school_exam";
 
     // Build exam/board choices exclusively from exams that actually have verified questions in catalog
@@ -765,8 +862,8 @@
 
     // Mediums strictly available for selected Exam/Board + Class/Stream/State + Subject
     const subjectRows = getFilteredCatalog("subject");
-    const MEDIUM_LABELS = { en: "English", hi: "हिंदी (Hindi)", gu: "ગુજરાતી (Gujarati)" };
-    const mediumList = ["en", "hi", "gu"].filter((med) =>
+    const MEDIUM_LABELS = { en: "English", hi: "हिंदी (Hindi)" };
+    const mediumList = ["en", "hi"].filter((med) =>
       subjectRows.some((row) => catalogMatchesMedium(row, med))
     );
     if (mc.medium !== "all" && !mediumList.includes(mc.medium)) {
@@ -821,33 +918,17 @@
       average_percentage: 0
     };
 
-    const historyHtml = state.mockHistory.length
-      ? state.mockHistory.map((h) => {
-          const scopeLabel = h.exam_name === "all" ? tr.allExamsOpt : h.exam_name;
-          const subParts = [
-            h.exam_category === "competitive" ? "Competitive (+1/-1)" : "School (+1/0)",
-            h.state_name && h.state_name !== "all" && h.state_name !== "All" ? h.state_name : null,
-            h.grade && h.grade !== "all" && h.grade !== "All" ? h.grade : null,
-            h.stream && h.stream !== "all" && h.stream !== "All" ? h.stream : null,
-            h.subject === "all" ? tr.subjects.all : formatSubjectLabel(h.subject, tr),
-            h.medium === "all" ? tr.allMediums : h.medium.toUpperCase()
-          ].filter(Boolean);
-          const pct = h.percentage ?? (h.total_marks > 0 ? Math.round((h.score / h.total_marks) * 1000) / 10 : 0);
-          return `
-            <div class="card" style="padding:12px;margin-bottom:8px">
-              <div class="section-header" style="margin-bottom:5px">
-                <strong>${escapeHtml(scopeLabel)}</strong>
-                <div style="display:flex;align-items:center;gap:6px">
-                  <span class="badge ${pct >= 50 ? "badge-verified" : "badge-pending"}">${h.score} / ${h.total_marks} (${pct}%)</span>
-                  <button type="button" class="btn btn-soft btn-sm" data-review-past="${h.id}">${escapeHtml(tr.reviewPastBtn)}</button>
-                </div>
-              </div>
-              <div class="meta-line">
-                <span>${escapeHtml(subParts.join(" • "))}</span>
-                <span>✓ ${h.correct_count} | ✕ ${h.wrong_count} | ⏱ ${formatSeconds(h.time_taken_sec || 0)}</span>
-              </div>
-            </div>`;
-        }).join("")
+    const formatDateTime = (raw) => {
+      if (!raw) return "";
+      const iso = String(raw).includes("T") ? String(raw) : String(raw).replace(" ", "T") + "Z";
+      const dt = new Date(iso);
+      if (Number.isNaN(dt.getTime())) return String(raw);
+      return dt.toLocaleString(undefined, { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+    };
+
+    const recentHistory = state.mockHistory.slice(0, 5);
+    const historyHtml = recentHistory.length
+      ? recentHistory.map((h) => renderHistoryRecordCard(h, tr, { showUser: false, formatDateTime })).join("")
       : `<div class="card empty-state" style="padding:18px">${escapeHtml(tr.noMockHistory)}</div>`;
 
     els.main.innerHTML = `
@@ -857,7 +938,7 @@
             <div style="font-size:0.78rem;opacity:0.9">Welcome,</div>
             <h2 style="margin:0;font-size:1.15rem">${escapeHtml(state.user.display_name)}</h2>
           </div>
-          <span class="badge" style="background:rgba(255,255,255,0.22);color:#fff">${escapeHtml(state.user.role.toUpperCase())}</span>
+          <span class="badge" style="background:rgba(255,255,255,0.22);color:#fff">${escapeHtml(formatUserCategoryBadge(state.user))}</span>
         </div>
         <div class="stats-row">
           <div class="stat-box"><span class="stat-val">${totalVerified}</span><span class="stat-lbl">${escapeHtml(tr.statVerified)}</span></div>
@@ -884,19 +965,21 @@
             <span class="badge ${isSchool ? "badge-verified" : "badge-pending"}">${isSchool ? "+1 / 0" : "+1 / -1"}</span>
           </div>
           <div class="info-banner" style="margin-bottom:10px">${escapeHtml(tr.mockSetupDesc)}</div>
+          ${classLock ? `<div class="info-banner" style="margin-bottom:10px;font-weight:700">🎓 ${escapeHtml(tr.studentClassLockedBanner || "Showing content for")} ${escapeHtml(classLock)} only</div>` : ""}
 
           <form class="card" id="mock-setup-form">
-            <label class="form-label" style="display:block;margin-bottom:6px">${escapeHtml(tr.mockCategoryLabel)}</label>
-            <div class="cat-card-grid">
-              <button type="button" class="cat-card ${!isSchool ? "active" : ""}" data-set-cat="competitive">
-                <div class="cat-card-title">🏆 Competitive Exam</div>
-                <div class="cat-card-sub">${escapeHtml(compSubText)}</div>
-              </button>
-              <button type="button" class="cat-card ${isSchool ? "active" : ""}" data-set-cat="school_exam">
-                <div class="cat-card-title">🏫 School Exam</div>
-                <div class="cat-card-sub">${escapeHtml(schoolSubText)}</div>
-              </button>
-            </div>
+            ${!classLock ? `
+              <label class="form-label" style="display:block;margin-bottom:6px">${escapeHtml(tr.mockCategoryLabel)}</label>
+              <div class="cat-card-grid">
+                <button type="button" class="cat-card ${!isSchool ? "active" : ""}" data-set-cat="competitive">
+                  <div class="cat-card-title">🏆 Competitive Exam</div>
+                  <div class="cat-card-sub">${escapeHtml(compSubText)}</div>
+                </button>
+                <button type="button" class="cat-card ${isSchool ? "active" : ""}" data-set-cat="school_exam">
+                  <div class="cat-card-title">🏫 School Exam</div>
+                  <div class="cat-card-sub">${escapeHtml(schoolSubText)}</div>
+                </button>
+              </div>` : ""}
 
             ${!isSchool ? `
               <div class="form-row-2">
@@ -926,10 +1009,14 @@
                 </div>
                 <div class="form-group">
                   <label class="form-label">${escapeHtml(tr.mockClassLabel)}</label>
-                  <select class="select" data-mock-field="grade">
-                    <option value="all">${escapeHtml(tr.allClassesOpt)}</option>
-                    ${classList.map((g) => `<option value="${escapeHtml(g)}" ${mc.grade === g ? "selected" : ""}>${escapeHtml(g)}</option>`).join("")}
-                  </select>
+                  ${classLock ? `
+                    <select class="select" disabled>
+                      <option value="${escapeHtml(classLock)}" selected>${escapeHtml(classLock)}</option>
+                    </select>` : `
+                    <select class="select" data-mock-field="grade">
+                      <option value="all">${escapeHtml(tr.allClassesOpt)}</option>
+                      ${classList.map((g) => `<option value="${escapeHtml(g)}" ${mc.grade === g ? "selected" : ""}>${escapeHtml(g)}</option>`).join("")}
+                    </select>`}
                 </div>
               </div>
               ${showStream ? `
@@ -996,25 +1083,29 @@
         <div>
           <div class="section-header" style="margin-bottom:8px">
             <h3 class="section-title">${escapeHtml(tr.mockHistoryTitle)}</h3>
+            <div style="display:flex;gap:6px;align-items:center">
+              ${state.user.role !== "admin" ? `<span class="badge badge-muted" title="${escapeHtml(tr.historyViewOnlyNote || "")}">🔒 ${escapeHtml(tr.historyViewOnlyBadge || "View Only")}</span>` : ""}
+              <button type="button" class="btn btn-outline btn-sm" data-open-history="1">${escapeHtml(tr.viewAllHistoryBtn || "View All")} →</button>
+            </div>
           </div>
-          <div class="card" style="margin-bottom:12px;background:linear-gradient(135deg,#eef2ff 0%,#f0f9ff 100%)">
-            <div style="font-size:0.78rem;font-weight:700;color:var(--primary);margin-bottom:8px">${escapeHtml(tr.overallPerfTitle)}</div>
+          <div class="card perf-summary-card" style="margin-bottom:12px">
+            <div style="font-size:0.78rem;font-weight:700;color:var(--primary);margin-bottom:10px">${escapeHtml(tr.overallPerfTitle)}</div>
             <div class="stats-row">
-              <div class="stat-box" style="background:#fff">
+              <div class="stat-box perf-stat">
                 <span class="stat-val" style="color:var(--primary)">${sum.overall_percentage}%</span>
                 <span class="stat-lbl" style="color:var(--text-soft)">${escapeHtml(tr.statOverallPct)}</span>
               </div>
-              <div class="stat-box" style="background:#fff">
+              <div class="stat-box perf-stat">
                 <span class="stat-val" style="color:var(--emerald)">${sum.total_score} / ${sum.total_marks}</span>
                 <span class="stat-lbl" style="color:var(--text-soft)">${escapeHtml(tr.totalScoreLbl)}</span>
               </div>
-              <div class="stat-box" style="background:#fff">
+              <div class="stat-box perf-stat">
                 <span class="stat-val" style="color:var(--sky)">${sum.average_percentage}%</span>
                 <span class="stat-lbl" style="color:var(--text-soft)">${escapeHtml(tr.avgPctLbl)}</span>
               </div>
             </div>
           </div>
-          <div style="max-height:540px;overflow-y:auto">
+          <div class="history-stack">
             ${historyHtml}
           </div>
         </div>
@@ -1065,7 +1156,7 @@
 
       <div class="mock-runner-layout">
         <div style="display:flex;flex-direction:column;gap:12px">
-          ${renderPracticeCard(q, qState, tr, ms.info.medium === "all" ? state.medium : ms.info.medium, state.bilingual, { isMockActive: true, isLocked })}
+          ${renderPracticeCard(q, qState, tr, ms.info.medium === "all" ? state.medium : ms.info.medium, false, { isMockActive: true, isLocked })}
 
           <div class="btn-row">
             <button type="button" class="btn btn-outline btn-sm" id="btn-mock-prev" ${ms.currentIdx === 0 ? "disabled" : ""}>${escapeHtml(tr.prevQuestion)}</button>
@@ -1117,19 +1208,194 @@
     return tr.notAnswered;
   }
 
+  function formatDateTimeShort(raw) {
+    if (!raw) return "";
+    const iso = String(raw).includes("T") ? String(raw) : String(raw).replace(" ", "T") + "Z";
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return String(raw);
+    return dt.toLocaleString(undefined, { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+  }
+
+  function getScoreTone(pct) {
+    if (pct >= 75) return "good";
+    if (pct >= 45) return "mid";
+    return "low";
+  }
+
+  function renderHistoryRecordCard(h, tr, opts = {}) {
+    const scopeLabel = h.exam_name === "all" ? tr.allExamsOpt : h.exam_name;
+    const isComp = h.exam_category === "competitive";
+    const subParts = [
+      h.state_name && h.state_name !== "all" && h.state_name !== "All" ? h.state_name : null,
+      h.grade && h.grade !== "all" && h.grade !== "All" ? h.grade : null,
+      h.stream && h.stream !== "all" && h.stream !== "All" ? h.stream : null,
+      h.subject === "all" ? tr.subjects.all : formatSubjectLabel(h.subject, tr),
+      h.topic && h.topic !== "all" && h.topic !== "All" ? h.topic : null
+    ].filter(Boolean);
+    const pct = h.percentage ?? (h.total_marks > 0 ? Math.round((h.score / h.total_marks) * 1000) / 10 : 0);
+    const clampedPct = Math.max(0, Math.min(100, pct));
+    const tone = getScoreTone(pct);
+    const isAdmin = state.user?.role === "admin";
+    const dateTxt = (opts.formatDateTime || formatDateTimeShort)(h.completed_at || h.started_at);
+    const medTxt = h.medium === "all" ? tr.allMediums : String(h.medium || "").toUpperCase();
+
+    return `
+      <div class="card history-card tone-${tone}">
+        <div class="history-card-top">
+          <div style="min-width:0">
+            <div class="history-card-title">${escapeHtml(scopeLabel)}</div>
+            <div class="history-card-date">
+              ${opts.showUser && (h.user_display_name || h.user_username)
+                ? `<span class="user-pill-inline">👤 ${escapeHtml(h.user_display_name || h.user_username)}${h.user_username ? ` <small>@${escapeHtml(h.user_username)}</small>` : ""}</span>`
+                : ""}
+              ${dateTxt ? `<span>📅 ${escapeHtml(dateTxt)}</span>` : ""}
+            </div>
+          </div>
+          <div class="history-score-chip tone-${tone}">
+            <strong>${h.score} / ${h.total_marks}</strong>
+            <span>${pct}%</span>
+          </div>
+        </div>
+
+        <div class="score-progress-track">
+          <div class="score-progress-fill tone-${tone}" style="width:${clampedPct}%"></div>
+        </div>
+
+        <div class="badge-row" style="margin:8px 0 10px">
+          <span class="badge ${isComp ? "badge-pending" : "badge-verified"}">${isComp ? "🏆 Competitive (+1/-1)" : "🏫 School (+1/0)"}</span>
+          <span class="badge badge-sky">${escapeHtml(medTxt)}</span>
+          ${subParts.map((sp) => `<span class="badge badge-muted">${escapeHtml(sp)}</span>`).join("")}
+        </div>
+
+        <div class="history-card-foot">
+          <div class="history-metrics">
+            <span class="hm-ok">✓ ${h.correct_count ?? 0}</span>
+            <span class="hm-bad">✕ ${h.wrong_count ?? 0}</span>
+            <span class="hm-skip">○ ${h.unanswered_count ?? 0}</span>
+            <span class="hm-time">⏱ ${formatSeconds(h.time_taken_sec || 0)}</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="btn btn-soft btn-sm" data-review-past="${h.id}">${escapeHtml(tr.reviewPastBtn)}</button>
+            ${isAdmin ? `<button type="button" class="btn btn-rose btn-sm" data-admin-del-history="${h.id}">${escapeHtml(tr.deleteBtn)}</button>` : ""}
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function getFilteredMyHistory() {
+    const q = (state.historyFilter.search || "").trim().toLowerCase();
+    const cat = state.historyFilter.exam_category || "all";
+    return state.mockHistory.filter((h) => {
+      if (cat !== "all" && h.exam_category !== cat) return false;
+      if (!q) return true;
+      return [h.exam_name, h.subject, h.topic, h.state_name, h.grade, h.stream, h.medium]
+        .filter(Boolean)
+        .some((v) => String(v).toLowerCase().includes(q));
+    });
+  }
+
+  function renderHistory() {
+    const tr = t();
+    const isAdmin = state.user?.role === "admin";
+    const sum = state.mockSummary || {
+      total_exams: state.mockHistory.length,
+      total_score: 0,
+      total_marks: 0,
+      overall_percentage: 0,
+      average_percentage: 0,
+      best_percentage: 0,
+      total_time_sec: 0
+    };
+
+    const buildGrid = () => {
+      const list = getFilteredMyHistory();
+      if (!list.length) {
+        return `<div class="card empty-state" style="padding:32px">${escapeHtml(tr.noMockHistory)}</div>`;
+      }
+      return list.map((h) => renderHistoryRecordCard(h, tr, { showUser: false })).join("");
+    };
+    state._rebuildMyHistoryGrid = buildGrid;
+
+    els.main.innerHTML = `
+      <div class="section-header">
+        <div>
+          <h2 class="section-title" style="font-size:1.2rem">${escapeHtml(tr.historyPageTitle || "My Exam History")}</h2>
+          <div style="font-size:0.78rem;color:var(--text-soft)">${escapeHtml(state.user.display_name)} (@${escapeHtml(state.user.username)})</div>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+          ${!isAdmin ? `<span class="badge badge-muted">🔒 ${escapeHtml(tr.historyViewOnlyBadge || "View Only")}</span>` : ""}
+          <span class="badge badge-primary">${state.mockHistory.length} ${escapeHtml(tr.statTests)}</span>
+        </div>
+      </div>
+
+      ${!isAdmin ? `<div class="info-banner">🔒 ${escapeHtml(tr.historyViewOnlyNote || "You can view and review all your completed exams here. Only Admin can delete exam history.")}</div>` : ""}
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <span class="kpi-icon" style="background:var(--primary-soft);color:var(--primary)">🎯</span>
+          <div><strong>${sum.total_exams}</strong><span>${escapeHtml(tr.statTests)}</span></div>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-icon" style="background:var(--emerald-soft);color:var(--emerald)">📈</span>
+          <div><strong>${sum.overall_percentage}%</strong><span>${escapeHtml(tr.statOverallPct)}</span></div>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-icon" style="background:var(--sky-soft);color:var(--sky)">🏅</span>
+          <div><strong>${sum.total_score} / ${sum.total_marks}</strong><span>${escapeHtml(tr.totalScoreLbl)}</span></div>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-icon" style="background:var(--amber-soft);color:var(--amber)">⭐</span>
+          <div><strong>${sum.best_percentage ?? 0}%</strong><span>${escapeHtml(tr.bestPctLbl || "Best %")}</span></div>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-icon" style="background:var(--violet-soft);color:var(--violet)">📊</span>
+          <div><strong>${sum.average_percentage}%</strong><span>${escapeHtml(tr.avgPctLbl)}</span></div>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-icon" style="background:var(--bg-muted);color:var(--text-muted)">⏱</span>
+          <div><strong>${formatSeconds(sum.total_time_sec || 0)}</strong><span>${escapeHtml(tr.totalTimeLbl || "Total Time")}</span></div>
+        </div>
+      </div>
+
+      <div class="card admin-filter-card">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <input type="search" class="input" id="history-filter-search" style="flex:1;min-width:200px" value="${escapeHtml(state.historyFilter.search)}" placeholder="${escapeHtml(tr.historySearchPlaceholder || "Search exam, subject or topic...")}" />
+          <select class="select-sm" id="history-filter-cat">
+            <option value="all" ${state.historyFilter.exam_category === "all" ? "selected" : ""}>${escapeHtml(tr.allCategoriesOpt)}</option>
+            <option value="competitive" ${state.historyFilter.exam_category === "competitive" ? "selected" : ""}>${escapeHtml(tr.examCategories.competitive)}</option>
+            <option value="school_exam" ${state.historyFilter.exam_category === "school_exam" ? "selected" : ""}>${escapeHtml(tr.examCategories.school_exam)}</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="cards-grid" id="my-history-grid">${buildGrid()}</div>
+    `;
+  }
+
   function renderMockResult(tr) {
     const ms = state.mockSession;
     const res = ms.result;
     const review = ms.review || [];
     const showReview = Boolean(ms.showReview);
     const pct = res.percentage ?? res.accuracy_percent ?? 0;
+    const clampedPct = Math.max(0, Math.min(100, pct));
+    const tone = getScoreTone(pct);
+    const radius = 52;
+    const circ = 2 * Math.PI * radius;
+    const dashOffset = circ * (1 - clampedPct / 100);
+    const isAdmin = state.user?.role === "admin";
+    const backLbl = ms.returnTab === "history"
+      ? `← ${tr.navHistory || "History"}`
+      : ms.returnTab === "admin_history"
+        ? `← ${tr.adminTabHistory || "Exam History"}`
+        : tr.takeAnotherMock;
 
     const reviewHtml = showReview
       ? review.map((item, idx) => {
           const q = item.question;
           const rawMed = ms.info?.medium || res.medium || state.medium;
           const med = rawMed === "all" ? state.medium : rawMed;
-          const { primary } = pickQuestionContent(q, med, state.bilingual);
+          const { primary } = pickQuestionContent(q, med, false);
           let ansSummary = "";
           if (q.qtype === "objective") {
             ansSummary = `${["A", "B", "C", "D"][primary.correctIndex]}: ${primary.options[primary.correctIndex]}`;
@@ -1165,16 +1431,31 @@
       : "";
 
     els.main.innerHTML = `
-      <div class="score-banner">
-        <div style="font-size:0.88rem;font-weight:700;opacity:0.92">${escapeHtml(tr.mockResultTitle)}</div>
-        <div class="score-big">${res.score} / ${res.total_marks}</div>
-        <div style="font-size:0.92rem;font-weight:700">${escapeHtml(tr.marksScored)} (${pct}%)</div>
-        <div style="font-size:0.78rem;opacity:0.9;margin-top:4px">
-          ${res.negative_marks_per_wrong > 0 ? "Competitive Exam (+1 Correct, -1 Wrong)" : "School Exam (+1 Correct, 0 Wrong)"}
+      <div class="score-banner tone-${tone}">
+        <div class="score-banner-inner">
+          <div class="score-ring-wrap">
+            <svg viewBox="0 0 124 124" class="score-ring-svg" aria-hidden="true">
+              <circle cx="62" cy="62" r="${radius}" class="score-ring-bg" />
+              <circle cx="62" cy="62" r="${radius}" class="score-ring-fg" stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${dashOffset.toFixed(2)}" />
+            </svg>
+            <div class="score-ring-center">
+              <strong>${pct}%</strong>
+              <span>Score</span>
+            </div>
+          </div>
+          <div class="score-banner-info">
+            <div style="font-size:0.86rem;font-weight:700;opacity:0.92">${escapeHtml(tr.mockResultTitle)}</div>
+            <div class="score-big">${res.score} / ${res.total_marks}</div>
+            <div style="font-size:0.85rem;opacity:0.94">
+              ${escapeHtml(tr.marksScored)} • ${res.negative_marks_per_wrong > 0 ? "Competitive (+1 / -1)" : "School (+1 / 0)"}
+            </div>
+            ${res.user_display_name ? `<div class="badge" style="margin-top:8px;background:rgba(255,255,255,0.22);color:#fff">👤 ${escapeHtml(res.user_display_name)}${res.user_username ? ` (@${escapeHtml(res.user_username)})` : ""}</div>` : ""}
+          </div>
         </div>
-        <div class="stats-row" style="margin-top:14px">
+        <div class="stats-row" style="margin-top:16px">
           <div class="stat-box"><span class="stat-val">${res.correct_count}</span><span class="stat-lbl">${escapeHtml(tr.correctLbl)}</span></div>
           <div class="stat-box"><span class="stat-val">${res.wrong_count}</span><span class="stat-lbl">${escapeHtml(tr.wrongLbl)}</span></div>
+          <div class="stat-box"><span class="stat-val">${res.unanswered_count ?? 0}</span><span class="stat-lbl">${escapeHtml(tr.skippedLbl)}</span></div>
           <div class="stat-box"><span class="stat-val">${formatSeconds(res.time_taken_sec)}</span><span class="stat-lbl">${escapeHtml(tr.timeTakenLbl)}</span></div>
         </div>
       </div>
@@ -1183,7 +1464,8 @@
         <button type="button" class="btn btn-emerald" style="flex:1" id="btn-toggle-review">
           ${escapeHtml(showReview ? tr.hideReviewBtnLabel : tr.reviewBtnLabel)}
         </button>
-        <button type="button" class="btn btn-primary" id="btn-mock-restart">${escapeHtml(tr.takeAnotherMock)}</button>
+        ${isAdmin && res.mock_test_id ? `<button type="button" class="btn btn-rose" data-admin-del-history="${res.mock_test_id}" data-del-from-result="1">🗑 ${escapeHtml(tr.deleteBtn)}</button>` : ""}
+        <button type="button" class="btn btn-primary" id="btn-mock-restart">${escapeHtml(backLbl)}</button>
       </div>
 
       ${showReview ? `
@@ -1220,13 +1502,13 @@
     if (state.filters.subject !== "all" && !practiceSubjects.includes(state.filters.subject)) {
       state.filters.subject = "all";
     }
-    const PRACTICE_MEDIUM_LABELS = { en: "English", hi: "हिंदी (Hindi)", gu: "ગુજરાતી (Gujarati)" };
+    const PRACTICE_MEDIUM_LABELS = { en: "English", hi: "हिंदी (Hindi)" };
     const practiceSubjectRows = practiceCatalogAfterExam.filter(
       (x) =>
         (state.filters.qtype === "all" || x.qtype === state.filters.qtype) &&
         (state.filters.subject === "all" || x.subject === state.filters.subject)
     );
-    const practiceMediums = ["en", "hi", "gu"].filter((med) =>
+    const practiceMediums = ["en", "hi"].filter((med) =>
       practiceSubjectRows.some((row) => catalogMatchesMedium(row, med))
     );
     if (state.filters.mediumFilter !== "all" && !practiceMediums.includes(state.filters.mediumFilter)) {
@@ -1259,18 +1541,21 @@
         </select>
       </div>`;
 
+    const classLock = getStudentClassLock();
+    const classBanner = classLock ? `<div class="info-banner" style="font-weight:700">🎓 ${escapeHtml(tr.studentClassLockedBanner || "Showing content for")} ${escapeHtml(classLock)} only</div>` : "";
     if (!current) {
-      els.main.innerHTML = `${filtersHtml}<div class="card empty-state">${escapeHtml(tr.noQuestionsMatch)}</div>`;
+      els.main.innerHTML = `${classBanner}${filtersHtml}<div class="card empty-state">${escapeHtml(tr.noQuestionsMatch)}</div>`;
       return;
     }
 
     els.main.innerHTML = `
+      ${classBanner}
       ${filtersHtml}
       <div class="meta-line" style="padding:0 4px">
         <span><strong>${state.practiceIdx + 1}</strong> / ${list.length}</span>
         <span>✓ ${escapeHtml(tr.statuses.verified)}</span>
       </div>
-      ${renderPracticeCard(current, state.practiceState, tr, state.medium, state.bilingual)}
+      ${renderPracticeCard(current, state.practiceState, tr, state.medium, false)}
       <div class="btn-row">
         <button type="button" class="btn btn-outline" id="btn-prev-q" ${state.practiceIdx === 0 ? "disabled" : ""}>${escapeHtml(tr.prevQuestion)}</button>
         ${!state.practiceState.checked
@@ -1292,9 +1577,37 @@
     };
   }
 
+  function readFileAsBase64(file) {
+    return file.arrayBuffer().then((buf) => {
+      const bytes = new Uint8Array(buf);
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += 8192) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      }
+      return btoa(binary);
+    });
+  }
+
+  function buildExcelSummaryBanner(res) {
+    const parts = [`${res.inserted || 0} added`, `${res.updated || 0} updated`];
+    if (res.duplicates_skipped) parts.push(`${res.duplicates_skipped} duplicate skipped`);
+    const otherErr = Math.max(0, (res.error_count || 0) - (res.duplicates_skipped || 0));
+    if (otherErr) parts.push(`${otherErr} invalid skipped`);
+    return {
+      summary: `Excel upload complete: ${parts.join(", ")}.`,
+      errorCount: res.error_count || 0,
+      errors: res.errors || []
+    };
+  }
+
   function renderSubmit() {
     const tr = t();
     const isAdmin = state.user.role === "admin";
+    const classLock = getStudentClassLock();
+    if (classLock) {
+      state.submitDraft.exam_category = "school_exam";
+      state.submitDraft.grade = classLock;
+    }
     const dyn = getDynamicQuestionOptions(state.submitDraft.exam_category);
     els.main.innerHTML = `
       <div class="section-header">
@@ -1302,6 +1615,27 @@
         <span class="badge badge-primary">+1 Mark</span>
       </div>
       <div class="info-banner">${escapeHtml(tr.submitNotice)}</div>
+      <div class="card" style="background:var(--bg-shell);margin-bottom:12px">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between">
+          <div style="font-size:0.85rem;font-weight:700">📊 Bulk Upload Questions via Excel (.xlsx)</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button type="button" class="btn btn-outline btn-sm" id="btn-user-excel-template">📄 ${escapeHtml(tr.downloadTemplateBtn)}</button>
+            <label class="btn btn-primary btn-sm" style="cursor:pointer;margin:0">
+              ⬆ ${escapeHtml(tr.uploadExcelBtn)}
+              <input type="file" id="user-excel-upload" accept=".xlsx" style="display:none" />
+            </label>
+          </div>
+        </div>
+        ${state.userExcelBanner ? `
+          <div class="${state.userExcelBanner.errorCount > 0 ? "warn-banner" : "info-banner"}" style="margin:10px 0 0">
+            <div><strong>${escapeHtml(state.userExcelBanner.summary)}</strong></div>
+            ${state.userExcelBanner.errors?.length ? `<div style="font-size:0.76rem;margin-top:4px">${state.userExcelBanner.errors.map((err) => escapeHtml(err)).join("<br/>")}</div>` : ""}
+          </div>` : ""}
+      </div>
+      ${state.submitBanner ? `
+        <div class="${state.submitBanner.type === "warn" ? "warn-banner" : "info-banner"}" style="margin:0 0 12px">
+          <strong>${escapeHtml(state.submitBanner.message)}</strong>
+        </div>` : ""}
       <div class="card">
         ${renderQuestionForm(state.submitDraft, tr, {
           isAdmin,
@@ -1486,6 +1820,7 @@
       <div class="seg-tabs">
         <button type="button" class="seg-tab ${state.adminSection === "questions" ? "active" : ""}" data-admin-sec="questions">${escapeHtml(tr.adminTabQuestions)} (${state.adminQueue.length})</button>
         <button type="button" class="seg-tab ${state.adminSection === "users" ? "active" : ""}" data-admin-sec="users">${escapeHtml(tr.adminTabUsers)} (${state.adminUsers.length})</button>
+        <button type="button" class="seg-tab ${state.adminSection === "history" ? "active" : ""}" data-admin-sec="history">${escapeHtml(tr.adminTabHistory || "Exam History")} (${state.adminHistory.length})</button>
       </div>`;
 
     const ephemeralWarningHtml = state.serverInfo && state.serverInfo.db_persistent === false
@@ -1510,7 +1845,8 @@
           const isBlocked = !u.is_active || Boolean(u.blocked_until);
           if (fMode === "active" && isBlocked) return false;
           if (fMode === "blocked" && !isBlocked) return false;
-          if (fMode === "student" && u.role !== "student") return false;
+          if (fMode === "student" && (u.role !== "student" || (u.user_category || "student") === "teacher")) return false;
+          if (fMode === "teacher" && (u.role !== "student" || (u.user_category || "student") !== "teacher")) return false;
           if (fMode === "admin" && u.role !== "admin") return false;
           if (!q) return true;
           return [
@@ -1523,7 +1859,9 @@
             u.city,
             u.district,
             u.state_name,
-            u.role
+            u.role,
+            u.user_category,
+            u.student_class
           ]
             .filter(Boolean)
             .some((v) => String(v).toLowerCase().includes(q));
@@ -1545,7 +1883,7 @@
                   <span style="font-size:0.78rem;color:var(--text-soft)">@${escapeHtml(u.username)}</span>
                 </div>
                 <div style="display:flex;gap:4px;flex-wrap:wrap">
-                  <span class="badge ${u.role === "admin" ? "badge-primary" : "badge-sky"}">${escapeHtml(u.role.toUpperCase())}</span>
+                  <span class="badge ${u.role === "admin" ? "badge-primary" : ((u.user_category || "student") === "teacher" ? "badge-verified" : "badge-sky")}">${escapeHtml(formatUserCategoryBadge(u))}</span>
                   <span class="badge ${statusCls}">${escapeHtml(statusLbl)}</span>
                 </div>
               </div>
@@ -1574,11 +1912,13 @@
                     <button type="button" class="btn btn-outline btn-sm" data-admin-block-user="${u.id}">
                       ⏳ ${escapeHtml(tr.tempBlockBtn)}
                     </button>`}
+                  <button type="button" class="btn btn-outline btn-sm" data-admin-user-history="${u.id}">📊 ${escapeHtml(tr.historyBtnLabel || "History")}</button>
                   <button type="button" class="btn btn-soft btn-sm" data-admin-reset-pw="${u.id}">🔑 ${escapeHtml(tr.resetUserPwBtn)}</button>
                   <button type="button" class="btn btn-soft btn-sm" data-admin-edit-user="${u.id}">${escapeHtml(tr.editBtn)}</button>
                   <button type="button" class="btn btn-rose btn-sm" data-admin-del-user="${u.id}">${escapeHtml(tr.deleteBtn)}</button>
                 </div>` : `
                 <div class="btn-row" style="align-items:center">
+                  <button type="button" class="btn btn-outline btn-sm" data-admin-user-history="${u.id}">📊 ${escapeHtml(tr.historyBtnLabel || "History")}</button>
                   <button type="button" class="btn btn-soft btn-sm" data-admin-reset-pw="${u.id}">🔑 ${escapeHtml(tr.resetUserPwBtn)}</button>
                   <span style="font-size:0.75rem;color:var(--text-soft)">Current logged-in Admin</span>
                 </div>`}
@@ -1588,7 +1928,8 @@
 
       const activeCount = state.adminUsers.filter((u) => u.is_active && !u.blocked_until).length;
       const blockedCount = state.adminUsers.length - activeCount;
-      const studentCount = state.adminUsers.filter((u) => u.role === "student").length;
+      const studentCount = state.adminUsers.filter((u) => u.role === "student" && (u.user_category || "student") !== "teacher").length;
+      const teacherCount = state.adminUsers.filter((u) => u.role === "student" && (u.user_category || "student") === "teacher").length;
       const adminCount = state.adminUsers.filter((u) => u.role === "admin").length;
       const uf = state.adminUserFilter || "all";
 
@@ -1607,6 +1948,7 @@
           <button type="button" class="seg-tab ${uf === "active" ? "active" : ""}" data-admin-user-filter="active">${escapeHtml(tr.userFilterActive)} (${activeCount})</button>
           <button type="button" class="seg-tab ${uf === "blocked" ? "active" : ""}" data-admin-user-filter="blocked">${escapeHtml(tr.userFilterBlocked)} (${blockedCount})</button>
           <button type="button" class="seg-tab ${uf === "student" ? "active" : ""}" data-admin-user-filter="student">${escapeHtml(tr.userFilterStudents)} (${studentCount})</button>
+          <button type="button" class="seg-tab ${uf === "teacher" ? "active" : ""}" data-admin-user-filter="teacher">${escapeHtml(tr.userFilterTeachers || "Teachers")} (${teacherCount})</button>
           <button type="button" class="seg-tab ${uf === "admin" ? "active" : ""}" data-admin-user-filter="admin">${escapeHtml(tr.userFilterAdmins)} (${adminCount})</button>
         </div>
         <div class="card admin-filter-card">
@@ -1615,6 +1957,112 @@
         <div class="cards-grid" id="admin-users-grid">${buildAdminUsersGridHtml()}</div>
       `;
       state._rebuildAdminUsersGrid = buildAdminUsersGridHtml;
+      return;
+    }
+
+    if (state.adminSection === "history") {
+      const hf = state.adminHistoryFilters;
+      const getFilteredAdminHistory = () => {
+        const q = (hf.search || "").trim().toLowerCase();
+        return state.adminHistory.filter((h) => {
+          if (hf.user_id !== "all" && String(h.user_id) !== String(hf.user_id)) return false;
+          if (hf.exam_category !== "all" && h.exam_category !== hf.exam_category) return false;
+          if (!q) return true;
+          return [
+            h.user_display_name,
+            h.user_username,
+            h.exam_name,
+            h.subject,
+            h.topic,
+            h.state_name,
+            h.grade,
+            h.stream,
+            h.medium
+          ]
+            .filter(Boolean)
+            .some((v) => String(v).toLowerCase().includes(q));
+        });
+      };
+      state._getFilteredAdminHistory = getFilteredAdminHistory;
+
+      const buildAdminHistoryHtml = () => {
+        const filtered = getFilteredAdminHistory();
+        const sumScore = filtered.reduce((acc, r) => acc + Number(r.score || 0), 0);
+        const sumMarks = filtered.reduce((acc, r) => acc + Number(r.total_marks || 0), 0);
+        const overallPct = sumMarks > 0 ? Math.round((sumScore / sumMarks) * 1000) / 10 : 0;
+        const avgPct = filtered.length
+          ? Math.round((filtered.reduce((acc, r) => acc + Number(r.percentage || 0), 0) / filtered.length) * 10) / 10
+          : 0;
+        const bestPct = filtered.length
+          ? Math.max(...filtered.map((r) => Number(r.percentage || 0)))
+          : 0;
+        const uniqStudents = new Set(filtered.map((r) => r.user_id).filter((v) => v !== null && v !== undefined)).size;
+        const totalTime = filtered.reduce((acc, r) => acc + Number(r.time_taken_sec || 0), 0);
+
+        const cards = filtered.length
+          ? `<div class="cards-grid">${filtered.map((h) => renderHistoryRecordCard(h, tr, { showUser: true })).join("")}</div>`
+          : `<div class="card empty-state" style="padding:24px">${escapeHtml(tr.noMockHistory)}</div>`;
+
+        return `
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <span class="kpi-icon" style="background:var(--primary-soft);color:var(--primary)">🎯</span>
+              <div><strong>${filtered.length}</strong><span>${escapeHtml(tr.statTests)}</span></div>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-icon" style="background:var(--sky-soft);color:var(--sky)">👥</span>
+              <div><strong>${uniqStudents}</strong><span>${escapeHtml(tr.studentsTestedLbl || "Students")}</span></div>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-icon" style="background:var(--emerald-soft);color:var(--emerald)">📈</span>
+              <div><strong>${overallPct}%</strong><span>${escapeHtml(tr.statOverallPct)}</span></div>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-icon" style="background:var(--violet-soft);color:var(--violet)">📊</span>
+              <div><strong>${avgPct}%</strong><span>${escapeHtml(tr.avgPctLbl)}</span></div>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-icon" style="background:var(--amber-soft);color:var(--amber)">⭐</span>
+              <div><strong>${bestPct}%</strong><span>${escapeHtml(tr.bestPctLbl || "Best %")}</span></div>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-icon" style="background:var(--bg-muted);color:var(--text-muted)">⏱</span>
+              <div><strong>${formatSeconds(totalTime)}</strong><span>${escapeHtml(tr.totalTimeLbl || "Total Time")}</span></div>
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between">
+            <span style="font-size:0.82rem;color:var(--text-muted);font-weight:700">${escapeHtml(tr.showingQuestionsLbl)} ${filtered.length} / ${state.adminHistory.length}</span>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" class="btn btn-outline btn-sm" style="color:var(--rose);border-color:rgba(225,29,72,0.35)" id="btn-admin-del-history-filtered" ${filtered.length === 0 ? "disabled" : ""}>🗑 ${escapeHtml(tr.deleteHistoryFilteredBtn || "Delete Filtered History")} (${filtered.length})</button>
+              <button type="button" class="btn btn-rose btn-sm" id="btn-admin-del-history-all" ${state.adminHistory.length === 0 ? "disabled" : ""}>🗑 ${escapeHtml(tr.deleteHistoryAllBtn || "Delete All History")} (${state.adminHistory.length})</button>
+            </div>
+          </div>
+          ${cards}
+        `;
+      };
+      state._rebuildAdminHistoryArea = buildAdminHistoryHtml;
+
+      els.main.innerHTML = `
+        ${sectionTabs}
+        ${ephemeralWarningHtml}
+        <div class="info-banner">🛡️ ${escapeHtml(tr.adminHistoryNote || "Only Admin can permanently delete exam history records.")}</div>
+        <div class="card admin-filter-card">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <input type="search" class="input" id="admin-history-search" style="flex:1;min-width:210px" value="${escapeHtml(hf.search)}" placeholder="${escapeHtml(tr.adminHistorySearchPlaceholder || "Search student, @username, exam, subject, topic...")}" />
+            <select class="select-sm" id="admin-history-user">
+              <option value="all" ${hf.user_id === "all" ? "selected" : ""}>${escapeHtml(tr.allUsersOpt || "All Users")}</option>
+              ${state.adminUsers.map((u) => `<option value="${u.id}" ${String(hf.user_id) === String(u.id) ? "selected" : ""}>${escapeHtml(u.display_name)} (@${escapeHtml(u.username)})</option>`).join("")}
+            </select>
+            <select class="select-sm" id="admin-history-cat">
+              <option value="all" ${hf.exam_category === "all" ? "selected" : ""}>${escapeHtml(tr.allCategoriesOpt)}</option>
+              <option value="competitive" ${hf.exam_category === "competitive" ? "selected" : ""}>${escapeHtml(tr.examCategories.competitive)}</option>
+              <option value="school_exam" ${hf.exam_category === "school_exam" ? "selected" : ""}>${escapeHtml(tr.examCategories.school_exam)}</option>
+            </select>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-admin-history-clear">${escapeHtml(tr.clearFiltersBtn)}</button>
+          </div>
+        </div>
+        <div id="admin-history-area" style="display:flex;flex-direction:column;gap:14px">${buildAdminHistoryHtml()}</div>
+      `;
       return;
     }
 
@@ -1656,8 +2104,8 @@
     if (af.subject !== "all" && !allSubjectOpts.includes(af.subject)) af.subject = "all";
 
     const adminSubjectRows = adminStreamRows.filter((q) => af.subject === "all" || q.subject === af.subject);
-    const allMediumOpts = ["en", "hi", "gu"].filter((m) =>
-      adminSubjectRows.some((q) => (m === "en" && q.content_en) || (m === "hi" && q.content_hi) || (m === "gu" && q.content_gu))
+    const allMediumOpts = ["en", "hi"].filter((m) =>
+      adminSubjectRows.some((q) => (m === "en" && q.content_en) || (m === "hi" && q.content_hi))
     );
     if (af.medium !== "all" && !allMediumOpts.includes(af.medium)) af.medium = "all";
 
@@ -1665,8 +2113,7 @@
       (q) =>
         af.medium === "all" ||
         (af.medium === "en" && q.content_en) ||
-        (af.medium === "hi" && q.content_hi) ||
-        (af.medium === "gu" && q.content_gu)
+        (af.medium === "hi" && q.content_hi)
     );
     const allTopicOpts = orderKnownFirst(adminMediumRows.map((q) => q.topic));
     if (af.topic !== "all" && !allTopicOpts.includes(af.topic)) af.topic = "all";
@@ -1716,7 +2163,7 @@
           <select class="select-sm" data-admin-filter="medium">
             <option value="all" ${af.medium === "all" ? "selected" : ""}>${escapeHtml(tr.allMediums)}</option>
             ${allMediumOpts
-              .map((m) => `<option value="${m}" ${af.medium === m ? "selected" : ""}>${m === "en" ? "EN" : m === "hi" ? "हिंदी (HI)" : "ગુજરાતી (GU)"}</option>`)
+              .map((m) => `<option value="${m}" ${af.medium === m ? "selected" : ""}>${m === "en" ? "EN" : "हिंदी (HI)"}</option>`)
               .join("")}
           </select>
           <select class="select-sm" data-admin-filter="subject">
@@ -1797,6 +2244,7 @@
     }
     if (state.tab === "mock") renderMock();
     else if (state.tab === "practice") renderPractice();
+    else if (state.tab === "history") renderHistory();
     else if (state.tab === "submit") renderSubmit();
     else if (state.tab === "mine") renderMine();
     else if (state.tab === "admin") renderAdmin();
@@ -1823,7 +2271,7 @@
         <button type="button" class="btn btn-outline btn-sm" id="modal-close">✕</button>
       </div>
       <p style="margin:0 0 12px;color:var(--text-muted);font-size:0.86rem">
-        @${escapeHtml(state.user.username)} • <strong>${escapeHtml(state.user.role.toUpperCase())}</strong>
+        @${escapeHtml(state.user.username)} • <strong>${escapeHtml(formatUserCategoryBadge(state.user))}</strong>
         ${state.user.mobile_number ? ` • 📱 ${escapeHtml(state.user.mobile_number)}` : ""}
         ${state.user.email ? ` • 📧 ${escapeHtml(state.user.email)}` : ""}
         ${state.user.city || state.user.district || state.user.state_name ? `<br/>📍 ${escapeHtml([state.user.city, state.user.district, state.user.state_name].filter(Boolean).join(", "))}` : ""}
@@ -1920,9 +2368,25 @@
         <div class="form-row-2">
           <div class="form-group">
             <label class="form-label">${escapeHtml(tr.roleLabel)}</label>
-            <select class="select" name="role">
-              <option value="student" ${existingUser?.role !== "admin" ? "selected" : ""}>Student</option>
+            <select class="select" name="role" id="admin-user-role">
+              <option value="student" ${existingUser?.role !== "admin" ? "selected" : ""}>User (Student / Teacher)</option>
               <option value="admin" ${existingUser?.role === "admin" ? "selected" : ""}>Admin</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">${escapeHtml(tr.userCategoryLabel || "Designation")}</label>
+            <select class="select" name="user_category" id="admin-user-category">
+              <option value="student" ${(existingUser?.user_category || "student") !== "teacher" ? "selected" : ""}>🎓 ${escapeHtml(tr.catStudent || "Student")}</option>
+              <option value="teacher" ${(existingUser?.user_category || "student") === "teacher" ? "selected" : ""}>👨‍🏫 ${escapeHtml(tr.catTeacher || "Teacher")}</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="form-group ${(existingUser?.role === "admin" || (existingUser?.user_category || "student") === "teacher") ? "hidden" : ""}" id="admin-user-class-wrap">
+            <label class="form-label">${escapeHtml(tr.selectClassLabel || "Class")}</label>
+            <select class="select" name="student_class" id="admin-user-class">
+              <option value="">${escapeHtml(tr.allClassesOpt || "All Classes")}</option>
+              ${SCHOOL_CLASSES.map((c) => `<option value="${escapeHtml(c)}" ${existingUser?.student_class === c ? "selected" : ""}>${escapeHtml(c)}</option>`).join("")}
             </select>
           </div>
           <div class="form-group">
@@ -1930,7 +2394,6 @@
             <select class="select" name="preferred_medium">
               <option value="en" ${existingUser?.preferred_medium === "en" ? "selected" : ""}>English</option>
               <option value="hi" ${existingUser?.preferred_medium === "hi" ? "selected" : ""}>हिंदी (Hindi)</option>
-              <option value="gu" ${existingUser?.preferred_medium === "gu" ? "selected" : ""}>ગુજરાતી (Gujarati)</option>
             </select>
           </div>
         </div>
@@ -2263,8 +2726,6 @@
   // ---- Global Event Delegation ----
   els.btnMedEn.addEventListener("click", () => setMedium("en"));
   els.btnMedHi.addEventListener("click", () => setMedium("hi"));
-  els.btnMedGu.addEventListener("click", () => setMedium("gu"));
-  els.btnBilingual.addEventListener("click", toggleBilingual);
   els.btnAccount.addEventListener("click", () => openAccountModal());
 
   els.connBanner.addEventListener("click", async (e) => {
@@ -2289,6 +2750,13 @@
     if (authTabBtn && !state.user) {
       state.authTab = authTabBtn.getAttribute("data-auth-tab");
       state.otpHint = null;
+      renderWelcome();
+      return;
+    }
+    const regCatBtn = e.target.closest("[data-reg-category]");
+    if (regCatBtn && !state.user) {
+      state.regCategory = regCatBtn.getAttribute("data-reg-category") === "teacher" ? "teacher" : "student";
+      if (state.regCategory === "teacher") state.regClass = "";
       renderWelcome();
       return;
     }
@@ -2347,7 +2815,7 @@
         state.user = res.user;
         state.tab = "mock";
         if (res.user.preferred_medium) {
-          state.medium = res.user.preferred_medium;
+          state.medium = res.user.preferred_medium === "hi" ? "hi" : "en";
           localStorage.setItem("svlexamsaathi_medium", state.medium);
           localStorage.removeItem("examsetu_medium");
         }
@@ -2402,12 +2870,23 @@
       return;
     }
 
+    const openHistoryBtn = e.target.closest("[data-open-history]");
+    if (openHistoryBtn) {
+      state.tab = "history";
+      await loadAllTabData();
+      return;
+    }
+
     const reviewPastBtn = e.target.closest("[data-review-past]");
     if (reviewPastBtn) {
       const testId = Number(reviewPastBtn.getAttribute("data-review-past"));
+      const prevTab = state.tab === "admin" && state.adminSection === "history"
+        ? "admin_history"
+        : (state.tab === "history" ? "history" : "mock");
       try {
         const detail = await ApiClient.mockTestDetail(testId);
         stopMockTimer();
+        state.tab = "mock";
         state.mockSession = {
           info: {
             id: detail.result.mock_test_id,
@@ -2419,9 +2898,35 @@
           questions: [],
           result: detail.result,
           review: detail.review,
-          showReview: true
+          showReview: true,
+          returnTab: prevTab
         };
-        renderMock();
+        render();
+      } catch (err) {
+        showToast(err.message);
+      }
+      return;
+    }
+
+    const delHistoryBtn = e.target.closest("[data-admin-del-history]");
+    if (delHistoryBtn) {
+      if (state.user?.role !== "admin") return;
+      const tid = Number(delHistoryBtn.getAttribute("data-admin-del-history"));
+      const fromResult = delHistoryBtn.getAttribute("data-del-from-result") === "1";
+      if (!window.confirm(tr.deleteHistoryConfirm || "Permanently delete this exam history record? This cannot be undone.")) return;
+      try {
+        await ApiClient.adminDeleteMockTest(tid);
+        showToast(tr.historyDeletedToast || "Exam history record deleted.");
+        if (fromResult) {
+          const ret = state.mockSession?.returnTab;
+          state.mockSession = null;
+          if (ret === "history") state.tab = "history";
+          else if (ret === "admin_history") {
+            state.tab = "admin";
+            state.adminSection = "history";
+          }
+        }
+        await loadAllTabData();
       } catch (err) {
         showToast(err.message);
       }
@@ -2504,9 +3009,19 @@
     }
 
     if (e.target.id === "btn-mock-restart") {
+      const ret = state.mockSession?.returnTab;
       stopMockTimer();
       state.mockSession = null;
-      renderMock();
+      if (ret === "history") {
+        state.tab = "history";
+        render();
+      } else if (ret === "admin_history" && state.user?.role === "admin") {
+        state.tab = "admin";
+        state.adminSection = "history";
+        render();
+      } else {
+        renderMock();
+      }
       return;
     }
 
@@ -2652,9 +3167,9 @@
       }
       return;
     }
-    if (e.target.id === "btn-admin-excel-template") {
+    if (e.target.id === "btn-admin-excel-template" || e.target.id === "btn-user-excel-template") {
       try {
-        await ApiClient.downloadAdminTemplate();
+        await ApiClient.downloadAdminTemplate(state.user?.role === "admin");
         showToast("Downloaded Excel sample template.");
       } catch (err) {
         showToast(err.message);
@@ -2800,6 +3315,53 @@
       if (u) openUserFormModal(u);
       return;
     }
+    const userHistoryBtn = e.target.closest("[data-admin-user-history]");
+    if (userHistoryBtn) {
+      state.adminHistoryFilters.user_id = userHistoryBtn.getAttribute("data-admin-user-history") || "all";
+      state.adminHistoryFilters.exam_category = "all";
+      state.adminHistoryFilters.search = "";
+      state.adminSection = "history";
+      renderAdmin();
+      return;
+    }
+    if (e.target.id === "btn-admin-history-clear") {
+      state.adminHistoryFilters = { user_id: "all", exam_category: "all", search: "" };
+      renderAdmin();
+      return;
+    }
+    if (e.target.id === "btn-admin-del-history-filtered") {
+      const list = typeof state._getFilteredAdminHistory === "function" ? state._getFilteredAdminHistory() : [];
+      const ids = list.map((h) => h.id);
+      if (!ids.length) return;
+      if (!window.confirm(`Permanently delete ${ids.length} filtered exam history record(s)? This cannot be undone.`)) return;
+      try {
+        const res = await ApiClient.adminDeleteMockTestsBulk({ mode: "ids", mock_test_ids: ids });
+        showToast(`Deleted ${res.deleted_count} exam history record(s).`);
+        await loadAllTabData();
+      } catch (err) {
+        showToast(err.message);
+      }
+      return;
+    }
+    if (e.target.id === "btn-admin-del-history-all") {
+      const total = state.adminHistory.length;
+      if (!total) return;
+      const typed = window.prompt(
+        `WARNING: This will permanently delete ALL ${total} exam history records across all users.\n\nType DELETE to confirm:`
+      );
+      if (!typed || typed.trim().toUpperCase() !== "DELETE") {
+        if (typed !== null) showToast("Cancelled: type DELETE to delete all exam history.");
+        return;
+      }
+      try {
+        const res = await ApiClient.adminDeleteMockTestsBulk({ mode: "all" });
+        showToast(`Deleted all ${res.deleted_count} exam history record(s).`);
+        await loadAllTabData();
+      } catch (err) {
+        showToast(err.message);
+      }
+      return;
+    }
     const delUserBtn = e.target.closest("[data-admin-del-user]");
     if (delUserBtn) {
       const uid = Number(delUserBtn.getAttribute("data-admin-del-user"));
@@ -2827,7 +3389,7 @@
         state.user = res.user;
         state.tab = "mock";
         if (res.user.preferred_medium) {
-          state.medium = res.user.preferred_medium;
+          state.medium = res.user.preferred_medium === "hi" ? "hi" : "en";
           localStorage.setItem("svlexamsaathi_medium", state.medium);
           localStorage.removeItem("examsetu_medium");
         }
@@ -2841,15 +3403,24 @@
     if (e.target.id === "welcome-register-form") {
       e.preventDefault();
       const payload = Object.fromEntries(new FormData(e.target).entries());
+      payload.user_category = state.regCategory || "student";
+      if (payload.user_category === "student" && !String(payload.student_class || "").trim()) {
+        showToast("Please select your class.");
+        return;
+      }
+      if (payload.user_category === "teacher") payload.student_class = "";
+      payload.preferred_medium = state.medium === "hi" ? "hi" : "en";
       payload.otp_channel = isSmsOtpEnabled() ? state.otpChannel : "email";
       try {
         const res = await ApiClient.verifyOtpRegister(payload);
         ApiClient.setToken(res.token);
         state.user = res.user;
         state.otpHint = null;
+        state.regCategory = "student";
+        state.regClass = "";
         state.tab = "mock";
         if (res.user.preferred_medium) {
-          state.medium = res.user.preferred_medium;
+          state.medium = res.user.preferred_medium === "hi" ? "hi" : "en";
           localStorage.setItem("svlexamsaathi_medium", state.medium);
           localStorage.removeItem("examsetu_medium");
         }
@@ -2937,10 +3508,50 @@
       if (gridEl && typeof state._rebuildAdminUsersGrid === "function") {
         gridEl.innerHTML = state._rebuildAdminUsersGrid();
       }
+    } else if (e.target.id === "history-filter-search") {
+      state.historyFilter.search = e.target.value;
+      const gridEl = document.getElementById("my-history-grid");
+      if (gridEl && typeof state._rebuildMyHistoryGrid === "function") {
+        gridEl.innerHTML = state._rebuildMyHistoryGrid();
+      }
+    } else if (e.target.id === "admin-history-search") {
+      state.adminHistoryFilters.search = e.target.value;
+      const areaEl = document.getElementById("admin-history-area");
+      if (areaEl && typeof state._rebuildAdminHistoryArea === "function") {
+        areaEl.innerHTML = state._rebuildAdminHistoryArea();
+      }
     }
   });
 
   els.main.addEventListener("change", async (e) => {
+    if (e.target.id === "reg-student-class") {
+      state.regClass = e.target.value;
+      return;
+    }
+    if (e.target.id === "history-filter-cat") {
+      state.historyFilter.exam_category = e.target.value;
+      const gridEl = document.getElementById("my-history-grid");
+      if (gridEl && typeof state._rebuildMyHistoryGrid === "function") {
+        gridEl.innerHTML = state._rebuildMyHistoryGrid();
+      }
+      return;
+    }
+    if (e.target.id === "admin-history-user") {
+      state.adminHistoryFilters.user_id = e.target.value;
+      const areaEl = document.getElementById("admin-history-area");
+      if (areaEl && typeof state._rebuildAdminHistoryArea === "function") {
+        areaEl.innerHTML = state._rebuildAdminHistoryArea();
+      }
+      return;
+    }
+    if (e.target.id === "admin-history-cat") {
+      state.adminHistoryFilters.exam_category = e.target.value;
+      const areaEl = document.getElementById("admin-history-area");
+      if (areaEl && typeof state._rebuildAdminHistoryArea === "function") {
+        areaEl.innerHTML = state._rebuildAdminHistoryArea();
+      }
+      return;
+    }
     const adminFilterField = e.target.getAttribute("data-admin-filter");
     if (adminFilterField) {
       state.adminFilters[adminFilterField] = e.target.value;
@@ -2964,36 +3575,48 @@
       state.adminExcelDefaultStatus = e.target.value;
       return;
     }
-    if (e.target.id === "admin-excel-upload") {
+    if (e.target.id === "admin-excel-upload" || e.target.id === "user-excel-upload") {
+      const isAdminUpload = e.target.id === "admin-excel-upload";
       const file = e.target.files?.[0];
       if (!file) return;
-      try {
-        const buf = await file.arrayBuffer();
-        const bytes = new Uint8Array(buf);
-        let binary = "";
-        for (let i = 0; i < bytes.length; i += 8192) {
-          binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      const setBanner = (banner) => {
+        if (isAdminUpload) {
+          state.adminExcelBanner = banner;
+          renderAdmin();
+        } else {
+          state.userExcelBanner = banner;
+          renderSubmit();
         }
-        const b64 = btoa(binary);
-        const res = await ApiClient.importAdminExcel({
-          file_base64: b64,
-          default_status: state.adminExcelDefaultStatus || "verified"
-        });
-        state.adminExcelBanner = {
-          summary: `Excel upload complete: ${res.inserted} added, ${res.updated} updated${res.error_count ? `, ${res.error_count} skipped` : ""}.`,
-          errorCount: res.error_count || 0,
-          errors: res.errors || []
-        };
-        showToast(state.adminExcelBanner.summary);
+      };
+      if (!file.name.toLowerCase().endsWith(".xlsx")) {
+        const msg = "Please select an .xlsx Excel file.";
+        setBanner({ summary: msg, errorCount: 1, errors: [] });
+        showToast(msg);
+        e.target.value = "";
+        return;
+      }
+      setBanner({ summary: `Uploading "${file.name}" and checking for duplicates... Please wait.`, errorCount: 0, errors: [] });
+      showToast("Uploading Excel file...");
+      try {
+        const b64 = await readFileAsBase64(file);
+        const res = isAdminUpload
+          ? await ApiClient.importAdminExcel({
+              file_base64: b64,
+              default_status: state.adminExcelDefaultStatus || "verified"
+            })
+          : await ApiClient.importUserExcel({ file_base64: b64 });
+        const summaryBanner = buildExcelSummaryBanner(res);
+        if (isAdminUpload) state.adminExcelBanner = summaryBanner;
+        else state.userExcelBanner = summaryBanner;
+        showToast(summaryBanner.summary);
         await loadAllTabData();
       } catch (err) {
-        state.adminExcelBanner = {
+        setBanner({
           summary: err.message || "Excel upload failed.",
           errorCount: 1,
           errors: []
-        };
-        showToast(state.adminExcelBanner.summary);
-        renderAdmin();
+        });
+        showToast(err.message || "Excel upload failed.");
       } finally {
         e.target.value = "";
       }
@@ -3063,7 +3686,14 @@
       const payload = buildPayloadFromDraft(state.submitDraft);
       const chkDirect = document.getElementById("chk-publish-direct");
       if (chkDirect?.checked) payload.publish_immediately = true;
-      await ApiClient.createQuestion(payload);
+      state.submitBanner = null;
+      try {
+        await ApiClient.createQuestion(payload);
+      } catch (err) {
+        state.submitBanner = { type: "warn", message: err.message || "Could not save question." };
+        renderSubmit();
+        throw err;
+      }
       state.submitDraft = defaultDraft();
       showToast(payload.publish_immediately ? tr.verifiedToast : tr.submittedSuccess);
       if (state.user?.role === "admin") {
@@ -3209,6 +3839,9 @@
       e.preventDefault();
       const editId = e.target.getAttribute("data-edit-id");
       const payload = Object.fromEntries(new FormData(e.target).entries());
+      if (payload.role === "admin" || payload.user_category === "teacher") {
+        payload.student_class = "";
+      }
       if (editId && !payload.password) delete payload.password;
       try {
         if (editId) {
@@ -3226,6 +3859,16 @@
   });
 
   els.modalSheet.addEventListener("change", (e) => {
+    if (e.target.id === "admin-user-role" || e.target.id === "admin-user-category") {
+      const roleEl = document.getElementById("admin-user-role");
+      const catEl = document.getElementById("admin-user-category");
+      const wrap = document.getElementById("admin-user-class-wrap");
+      if (wrap) {
+        const hide = roleEl?.value === "admin" || catEl?.value === "teacher";
+        wrap.classList.toggle("hidden", hide);
+      }
+      return;
+    }
     if (e.target.id === "block-duration-choice") {
       const wrap = document.getElementById("block-custom-until-wrap");
       if (wrap) wrap.classList.toggle("hidden", e.target.value !== "custom");

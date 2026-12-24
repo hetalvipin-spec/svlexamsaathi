@@ -726,7 +726,7 @@ window.ExamComponents = (() => {
           <div class="form-group">
             <label class="form-label">${escapeHtml(t.enterMediumLabel)}</label>
             <div class="chip-group" style="padding-top:4px">
-              ${[["en", "EN"], ["hi", "हिंदी"], ["gu", "ગુજરાતી"]].map(([code, lbl]) => `
+              ${[["en", "EN"], ["hi", "हिंदी"]].map(([code, lbl]) => `
                 <button type="button" class="choice-chip ${draft.langs[code] ? "active" : ""}" data-draft-lang="${code}">${lbl}</button>
               `).join("")}
             </div>
@@ -761,7 +761,6 @@ window.ExamComponents = (() => {
 
         ${draft.langs.en ? renderMediumInputs(draft, "en", t) : ""}
         ${draft.langs.hi ? renderMediumInputs(draft, "hi", t) : ""}
-        ${draft.langs.gu ? renderMediumInputs(draft, "gu", t) : ""}
 
         ${isAdmin && showAdminPublishToggle ? `
           <label style="display:flex;align-items:center;gap:8px;font-size:0.84rem;font-weight:600;margin-bottom:12px">
