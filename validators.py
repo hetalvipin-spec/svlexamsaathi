@@ -1,6 +1,7 @@
 """Validation and normalization for multilingual svlexamsaathi questions, mock tests, and users."""
 
 import re
+from typing import Any
 
 from auth import normalize_mobile
 
