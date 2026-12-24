@@ -1703,6 +1703,216 @@ class SvlexamsaathiApiTestCase(unittest.TestCase):
         self._req("DELETE", f"/api/admin/users/{s_uid}", token=admin_token)
         self._req("DELETE", f"/api/admin/users/{t_uid}", token=admin_token)
 
+    def test_23_multi_class_questions_up_to_10_catalog_filter_merge_and_excel(self):
+        import base64
+        import io
+        from openpyxl import Workbook, load_workbook
+
+        st, admin_login = self._req("POST", "/api/auth/login", {"username": "admin", "password": "admin123"})
+        self.assertEqual(st, 200)
+        admin_token = admin_login["token"]
+
+        st, stu_login = self._req("POST", "/api/auth/login", {"username": "student1", "password": "student123"})
+        self.assertEqual(st, 200)
+        student_token = stu_login["token"]
+
+        # 1. Admin creates a question spanning 10 classes (max allowed)
+        ten_classes = [f"Class {i}" for i in range(1, 11)]
+        payload_10 = {
+            "qtype": "true_false",
+            "exam_category": "school_exam",
+            "exam_name": "CBSE",
+            "state_name": "All",
+            "grades": ten_classes,
+            "stream": "All",
+            "subject": "math",
+            "topic": "MultiClass Guard",
+            "difficulty": "easy",
+            "publish_immediately": True,
+            "content_en": {
+                "prompt": "Zero is neither positive nor negative.",
+                "correctBool": True,
+                "explanation": "Zero is the additive identity.",
+            },
+        }
+        st, created_10 = self._req("POST", "/api/questions", payload_10, token=admin_token)
+        self.assertEqual(st, 201)
+        q10 = created_10["question"]
+        q10_id = q10["id"]
+        self.assertEqual(q10["grade"], ", ".join(ten_classes))
+        self.assertEqual(q10["grades"], ten_classes)
+
+        # 2. 11 classes must be rejected (400)
+        eleven_classes = [f"Class {i}" for i in range(1, 12)]
+        payload_11 = {
+            **payload_10,
+            "grades": eleven_classes,
+            "content_en": {
+                "prompt": "One multiplied by any number equals the same number.",
+                "correctBool": True,
+                "explanation": "Multiplicative identity.",
+            },
+        }
+        st, err_11 = self._req("POST", "/api/questions", payload_11, token=admin_token)
+        self.assertEqual(st, 400)
+        self.assertIn("at most 10", err_11["error"].lower())
+
+        # 3. Exact token filter: Class 1 matches q10, does NOT match Class 10-only questions
+        st, q_c1 = self._req("GET", "/api/questions?scope=verified&grade=Class+1&topic=MultiClass+Guard")
+        self.assertEqual(st, 200)
+        self.assertEqual([q["id"] for q in q_c1["questions"]], [q10_id])
+
+        st, q_c1_all = self._req("GET", "/api/questions?scope=verified&grade=Class+1")
+        self.assertEqual(st, 200)
+        self.assertTrue(all("Class 1" in q["grades"] for q in q_c1_all["questions"]))
+
+        # 4. Catalog expands q10 into each individual class bucket
+        st, cat = self._req("GET", "/api/catalog")
+        self.assertEqual(st, 200)
+        mc_grades = {it["grade"] for it in cat["items"] if it["topic"] == "MultiClass Guard"}
+        self.assertEqual(mc_grades, set(ten_classes))
+
+        # 5. Student locked to Class 9 sees q10 in catalog (only Class 9 bucket), questions, and mock test
+        st, otp_s = self._req("POST", "/api/auth/send-otp", {"mobile_number": "9666111222", "purpose": "register"})
+        self.assertEqual(st, 200)
+        st, reg_s = self._req(
+            "POST",
+            "/api/auth/verify-otp-register",
+            {
+                "mobile_number": "9666111222",
+                "otp_code": otp_s["demo_otp"],
+                "username": "mc_student9",
+                "display_name": "Class9 Student",
+                "user_category": "student",
+                "student_class": "Class 9",
+                "preferred_medium": "en",
+                "password": "pass1234",
+            },
+        )
+        self.assertEqual(st, 201)
+        s9_token = reg_s["token"]
+        s9_uid = reg_s["user"]["id"]
+
+        st, s9_cat = self._req("GET", "/api/catalog", token=s9_token)
+        self.assertEqual(st, 200)
+        self.assertTrue(all(it["grade"] == "Class 9" for it in s9_cat["items"]))
+        self.assertTrue(any(it["topic"] == "MultiClass Guard" for it in s9_cat["items"]))
+
+        st, s9_qs = self._req("GET", "/api/questions?scope=verified&topic=MultiClass+Guard", token=s9_token)
+        self.assertEqual(st, 200)
+        self.assertEqual([q["id"] for q in s9_qs["questions"]], [q10_id])
+
+        st, s9_mock = self._req(
+            "POST",
+            "/api/mock-tests/start",
+            {
+                "exam_category": "school_exam",
+                "exam_name": "CBSE",
+                "grade": "Class 9",
+                "medium": "en",
+                "subject": "math",
+                "topic": "MultiClass Guard",
+                "num_questions": 1,
+            },
+            token=s9_token,
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual([q["id"] for q in s9_mock["questions"]], [q10_id])
+
+        # 6. Duplicate question with a NEW class:
+        #    - Create a 2-class question (Class 6, Class 7)
+        #    - Admin re-submits with Class 8 -> auto-merges to Class 6, Class 7, Class 8 (200)
+        #    - Admin re-submits with Class 7 (already present) -> rejected (409)
+        #    - Student re-submits with Class 9 -> rejected (409)
+        dup_payload = {
+            **{k: v for k, v in payload_10.items() if k != "grades"},
+            "grade": "Class 6, Class 7",
+            "content_en": {
+                "prompt": "A triangle has exactly three sides.",
+                "correctBool": True,
+                "explanation": "Basic polygon definition.",
+            },
+        }
+        st, q_tri = self._req("POST", "/api/questions", dup_payload, token=admin_token)
+        self.assertEqual(st, 201)
+        q_tri_id = q_tri["question"]["id"]
+        self.assertEqual(q_tri["question"]["grade"], "Class 6, Class 7")
+
+        st, merged_res = self._req(
+            "POST",
+            "/api/questions",
+            {**dup_payload, "grade": "Class 8"},
+            token=admin_token,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(merged_res["merged_classes"])
+        self.assertEqual(merged_res["added_classes"], ["Class 8"])
+        self.assertEqual(merged_res["question"]["grade"], "Class 6, Class 7, Class 8")
+
+        st, still_dup = self._req(
+            "POST",
+            "/api/questions",
+            {**dup_payload, "grade": "Class 7"},
+            token=admin_token,
+        )
+        self.assertEqual(st, 409)
+
+        st, stu_dup = self._req(
+            "POST",
+            "/api/questions",
+            {**dup_payload, "grade": "Class 9"},
+            token=student_token,
+        )
+        self.assertEqual(st, 409)
+
+        # 7. Admin Excel import merges new class on duplicate and preserves multi-class on export
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Questions"
+        ws.append(["exam_category", "exam_name", "grade", "subject", "topic", "qtype", "difficulty", "correct_answer", "prompt_en", "status"])
+        ws.append(["school_exam", "CBSE", "Class 9, Class 10", "math", "MultiClass Guard", "true_false", "easy", "TRUE", "A triangle has exactly three sides.", "verified"])
+        ws.append(["school_exam", "CBSE", "Class 5, Class 6, Class 7", "math", "MultiClass Guard", "true_false", "easy", "TRUE", "A square has four equal sides.", "verified"])
+        buf = io.BytesIO()
+        wb.save(buf)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        st, imp = self._req(
+            "POST",
+            "/api/admin/questions/import-excel",
+            {"file_base64": b64, "default_status": "verified"},
+            token=admin_token,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(imp["classes_merged"], 1)
+        self.assertEqual(imp["updated"], 1)
+        self.assertEqual(imp["inserted"], 1)
+
+        st, check_tri = self._req("GET", f"/api/questions?scope=verified&topic=MultiClass+Guard", token=admin_token)
+        self.assertEqual(st, 200)
+        by_id = {q["id"]: q for q in check_tri["questions"]}
+        self.assertEqual(by_id[q_tri_id]["grade"], "Class 6, Class 7, Class 8, Class 9, Class 10")
+
+        # Export Excel and confirm multi-class string is preserved
+        req = urllib.request.Request(
+            f"{self.base_url}/api/admin/questions/export.xlsx?topic=MultiClass+Guard",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        with urllib.request.urlopen(req) as resp:
+            xlsx_bytes = resp.read()
+        exp_wb = load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
+        exp_ws = exp_wb["Questions"]
+        headers = [c for c in next(exp_ws.iter_rows(values_only=True))]
+        grade_idx = headers.index("grade")
+        exported_grades = {r[grade_idx] for r in exp_ws.iter_rows(min_row=2, values_only=True) if r[grade_idx]}
+        self.assertIn(", ".join(ten_classes), exported_grades)
+        self.assertIn("Class 6, Class 7, Class 8, Class 9, Class 10", exported_grades)
+        self.assertIn("Class 5, Class 6, Class 7", exported_grades)
+
+        # Clean up
+        for q in check_tri["questions"]:
+            self._req("DELETE", f"/api/questions/{q['id']}", token=admin_token)
+        self._req("DELETE", f"/api/admin/users/{s9_uid}", token=admin_token)
+
 
 class SvlexamsaathiDefaultCatalogTestCase(unittest.TestCase):
     """Verify default DB init never seeds demo exams/students and drop_and_recreate_db resets cleanly."""
