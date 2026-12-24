@@ -1292,6 +1292,417 @@ class SvlexamsaathiApiTestCase(unittest.TestCase):
         status, _ = self._req("DELETE", f"/api/admin/users/{user['id']}", token=admin_token)
         self.assertEqual(status, 200)
 
+    def test_20_duplicate_question_blocked_on_form_update_and_user_excel(self):
+        import base64
+        import io
+        from openpyxl import Workbook
+
+        admin_token = self._login("admin", "admin123")
+        student_token = self._login("student1", "student123")
+
+        payload1 = {
+            "qtype": "objective",
+            "exam_category": "competitive",
+            "exam_name": "General GK",
+            "subject": "gk",
+            "topic": "Duplicate Guard Test",
+            "difficulty": "easy",
+            "content_en": {
+                "prompt": "Which planet is known as the Red Planet?",
+                "options": ["Earth", "Mars", "Venus", "Jupiter"],
+                "correctIndex": 1,
+                "explanation": "Iron oxide gives Mars a reddish look.",
+            },
+        }
+        status, created1 = self._req("POST", "/api/questions", payload1, token=student_token)
+        self.assertEqual(status, 201)
+        q1_id = created1["question"]["id"]
+
+        # Exact or whitespace/case duplicate via POST /api/questions must be rejected (409) and not stored
+        dup_payload = {
+            **payload1,
+            "content_en": {
+                **payload1["content_en"],
+                "prompt": "  which PLANET is known as the red planet?  ",
+            },
+        }
+        status, dup_res = self._req("POST", "/api/questions", dup_payload, token=admin_token)
+        self.assertEqual(status, 409)
+        self.assertIn("already exists", dup_res["error"].lower())
+        self.assertEqual(dup_res["duplicate_id"], q1_id)
+
+        # Create a second distinct question, then try editing it into a duplicate of q1
+        payload2 = {
+            **payload1,
+            "content_en": {
+                "prompt": "Which gas do plants absorb during photosynthesis?",
+                "options": ["Oxygen", "Nitrogen", "Carbon Dioxide", "Argon"],
+                "correctIndex": 2,
+                "explanation": "Plants absorb CO2.",
+            },
+        }
+        status, created2 = self._req("POST", "/api/questions", payload2, token=student_token)
+        self.assertEqual(status, 201)
+        q2_id = created2["question"]["id"]
+
+        status, put_dup = self._req("PUT", f"/api/questions/{q2_id}", dup_payload, token=student_token)
+        self.assertEqual(put_dup["duplicate_id"], q1_id)
+        self.assertEqual(status, 409)
+
+        # Editing q2 with its own prompt still succeeds
+        status, put_ok = self._req(
+            "PUT",
+            f"/api/questions/{q2_id}",
+            {**payload2, "topic": "Updated Topic"},
+            token=student_token,
+        )
+        self.assertEqual(status, 200)
+
+        # Student/User Excel upload (/api/questions/import-excel):
+        # - Row 2: duplicate of q1 (already in DB) -> skipped
+        # - Row 3: brand new question -> inserted as pending
+        # - Row 4: duplicate of Row 3 in same Excel file -> skipped
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Questions"
+        ws.append(
+            [
+                "exam_category", "exam_name", "subject", "topic", "qtype", "difficulty",
+                "correct_answer", "prompt_en", "option_a_en", "option_b_en", "option_c_en", "option_d_en",
+                "status",
+            ]
+        )
+        ws.append(
+            [
+                "competitive", "General GK", "gk", "Duplicate Guard Test", "objective", "easy",
+                "B", "Which planet is known as the Red Planet?", "Earth", "Mars", "Venus", "Jupiter",
+                "verified",
+            ]
+        )
+        ws.append(
+            [
+                "competitive", "General GK", "gk", "Duplicate Guard Test", "objective", "easy",
+                "A", "What is the largest ocean on Earth?", "Pacific", "Atlantic", "Indian", "Arctic",
+                "verified",
+            ]
+        )
+        ws.append(
+            [
+                "competitive", "General GK", "gk", "Duplicate Guard Test", "objective", "easy",
+                "A", "what is the LARGEST ocean on earth?", "Pacific", "Atlantic", "Indian", "Arctic",
+                "verified",
+            ]
+        )
+        buf = io.BytesIO()
+        wb.save(buf)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        status, user_imp = self._req(
+            "POST",
+            "/api/questions/import-excel",
+            {"file_base64": b64},
+            token=student_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(user_imp["inserted"], 1)
+        self.assertEqual(user_imp["duplicates_skipped"], 2)
+        self.assertEqual(user_imp["error_count"], 2)
+        self.assertTrue(any("Duplicate question" in e for e in user_imp["errors"]))
+
+        # Verify student Excel upload forced status='pending' and only 1 new row was stored
+        _, topic_qs = self._req(
+            "GET",
+            "/api/questions?scope=admin_queue&status=all&topic=Duplicate+Guard+Test",
+            token=admin_token,
+        )
+        ocean_rows = [q for q in topic_qs["questions"] if "largest ocean" in q["content_en"]["prompt"].lower()]
+        self.assertEqual(len(ocean_rows), 1)
+        self.assertEqual(ocean_rows[0]["status"], "pending")
+
+        # Clean up
+        for q in topic_qs["questions"]:
+            self._req("DELETE", f"/api/questions/{q['id']}", token=admin_token)
+        self._req("DELETE", f"/api/questions/{q2_id}", token=admin_token)
+
+    def test_21_exam_history_user_isolation_and_admin_only_delete(self):
+        admin_token = self._login("admin", "admin123")
+        s1_token = self._login("student1", "student123")
+        s2_token = self._login("student2", "student123")
+
+        def _take_mock(token: str, exam_category: str = "school_exam", exam_name: str = "CBSE", grade: str = "Class 10", subject: str = "science") -> int:
+            st, started = self._req(
+                "POST",
+                "/api/mock-tests/start",
+                {
+                    "exam_category": exam_category,
+                    "exam_name": exam_name,
+                    "grade": grade,
+                    "medium": "en",
+                    "subject": subject,
+                    "topic": "all",
+                    "num_questions": 2,
+                },
+                token=token,
+            )
+            self.assertEqual(st, 201)
+            mid = started["mock_test"]["id"]
+            st, submitted = self._req(
+                "POST",
+                f"/api/mock-tests/{mid}/submit",
+                {"answers": {}, "time_taken_sec": 30},
+                token=token,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(submitted["result"]["mock_test_id"], mid)
+            return mid
+
+        m1 = _take_mock(s1_token)
+        m2 = _take_mock(s2_token)
+
+        # Student 1 only sees their own history (never Student 2's exam)
+        st, h1 = self._req("GET", "/api/mock-tests/history", token=s1_token)
+        self.assertEqual(st, 200)
+        h1_ids = [r["id"] for r in h1["history"]]
+        self.assertIn(m1, h1_ids)
+        self.assertNotIn(m2, h1_ids)
+        self.assertIn("best_percentage", h1["summary"])
+        self.assertIn("total_time_sec", h1["summary"])
+
+        # Student 2 only sees their own history (never Student 1's exam)
+        st, h2 = self._req("GET", "/api/mock-tests/history", token=s2_token)
+        self.assertEqual(st, 200)
+        h2_ids = [r["id"] for r in h2["history"]]
+        self.assertIn(m2, h2_ids)
+        self.assertNotIn(m1, h2_ids)
+
+        # Cross-user detail view is forbidden for students, allowed for admin
+        st, _ = self._req("GET", f"/api/mock-tests/{m1}", token=s2_token)
+        self.assertEqual(st, 403)
+        st, _ = self._req("GET", f"/api/mock-tests/{m2}", token=s1_token)
+        self.assertEqual(st, 403)
+        st, adm_detail = self._req("GET", f"/api/mock-tests/{m1}", token=admin_token)
+        self.assertEqual(st, 200)
+        self.assertEqual(adm_detail["result"]["mock_test_id"], m1)
+        self.assertIsNotNone(adm_detail["result"]["user_display_name"])
+
+        # Anonymous/unowned completed mock test cannot be viewed by a regular student
+        from db import get_connection
+        st, anon_start = self._req(
+            "POST",
+            "/api/mock-tests/start",
+            {
+                "exam_category": "school_exam",
+                "exam_name": "CBSE",
+                "grade": "Class 10",
+                "medium": "en",
+                "subject": "science",
+                "topic": "all",
+                "num_questions": 2,
+            },
+        )
+        self.assertEqual(st, 201)
+        anon_id = anon_start["mock_test"]["id"]
+        st, _ = self._req("POST", f"/api/mock-tests/{anon_id}/submit", {"answers": {}, "time_taken_sec": 10})
+        self.assertEqual(st, 200)
+        st, _ = self._req("GET", f"/api/mock-tests/{anon_id}", token=s1_token)
+        self.assertEqual(st, 403)
+
+        # Students cannot view admin all-users history or delete ANY history record
+        st, _ = self._req("GET", "/api/admin/mock-tests/history", token=s1_token)
+        self.assertEqual(st, 403)
+        st, del_err1 = self._req("DELETE", f"/api/admin/mock-tests/{m1}", token=s1_token)
+        self.assertEqual(st, 403)
+        self.assertIn("admin", del_err1["error"].lower())
+        st, del_err2 = self._req("DELETE", f"/api/mock-tests/{m1}", token=s1_token)
+        self.assertEqual(st, 403)
+        self.assertIn("admin", del_err2["error"].lower())
+        st, _ = self._req("POST", "/api/admin/mock-tests/delete-bulk", {"mode": "ids", "mock_test_ids": [m1]}, token=s1_token)
+        self.assertEqual(st, 403)
+        st, _ = self._req("POST", "/api/admin/mock-tests/delete-bulk", {"mode": "all"}, token=s1_token)
+        self.assertEqual(st, 403)
+
+        # Admin CAN list all users' exam history & filter by user/search
+        st, all_h = self._req("GET", "/api/admin/mock-tests/history", token=admin_token)
+        self.assertEqual(st, 200)
+        all_ids = [r["id"] for r in all_h["history"]]
+        self.assertIn(m1, all_ids)
+        self.assertIn(m2, all_ids)
+        self.assertIn(anon_id, all_ids)
+        self.assertGreaterEqual(all_h["summary"]["total_students"], 2)
+
+        s1_uid = next(r["user_id"] for r in all_h["history"] if r["id"] == m1)
+        st, filt_h = self._req("GET", f"/api/admin/mock-tests/history?user_id={s1_uid}", token=admin_token)
+        self.assertEqual(st, 200)
+        self.assertTrue(all(r["user_id"] == s1_uid for r in filt_h["history"]))
+
+        # Admin CAN delete single history record
+        st, del_ok = self._req("DELETE", f"/api/admin/mock-tests/{m1}", token=admin_token)
+        self.assertEqual(st, 200)
+        self.assertTrue(del_ok["ok"])
+        st, h1_after = self._req("GET", "/api/mock-tests/history", token=s1_token)
+        self.assertNotIn(m1, [r["id"] for r in h1_after["history"]])
+
+        # Verify mock_test_answers rows for deleted test were cleaned up
+        conn = get_connection(self.cfg)
+        try:
+            rem = conn.execute("SELECT COUNT(*) AS cnt FROM mock_test_answers WHERE mock_test_id = ?", (m1,)).fetchone()["cnt"]
+            self.assertEqual(int(rem), 0)
+        finally:
+            conn.close()
+
+        # Admin CAN bulk delete by IDs
+        st, bulk_ok = self._req(
+            "POST",
+            "/api/admin/mock-tests/delete-bulk",
+            {"mode": "ids", "mock_test_ids": [m2, anon_id]},
+            token=admin_token,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(bulk_ok["deleted_count"], 2)
+
+    def test_22_teacher_and_student_class_scoped_registration(self):
+        admin_token = self._login("admin", "admin123")
+
+        # 1. Student registration with explicit user_category='student' requires student_class
+        st, otp_s = self._req("POST", "/api/auth/send-otp", {"mobile_number": "9666555444", "purpose": "register"})
+        self.assertEqual(st, 200)
+        st, err_cls = self._req(
+            "POST",
+            "/api/auth/verify-otp-register",
+            {
+                "mobile_number": "9666555444",
+                "otp_code": otp_s["demo_otp"],
+                "username": "rohan_cls10",
+                "display_name": "Rohan Patel",
+                "user_category": "student",
+                "student_class": "",
+                "preferred_medium": "en",
+                "password": "pass1234",
+            },
+        )
+        self.assertEqual(st, 400)
+        self.assertIn("class", err_cls["error"].lower())
+
+        # 2. Valid Student registration for Class 10
+        st, reg_s = self._req(
+            "POST",
+            "/api/auth/verify-otp-register",
+            {
+                "mobile_number": "9666555444",
+                "otp_code": otp_s["demo_otp"],
+                "username": "rohan_cls10",
+                "display_name": "Rohan Patel",
+                "user_category": "student",
+                "student_class": "Class 10",
+                "preferred_medium": "en",
+                "password": "pass1234",
+            },
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(reg_s["user"]["user_category"], "student")
+        self.assertEqual(reg_s["user"]["student_class"], "Class 10")
+        s_token = reg_s["token"]
+        s_uid = reg_s["user"]["id"]
+
+        # 3. Student ONLY sees Class 10 content in catalog, questions, and stats
+        st, s_cat = self._req("GET", "/api/catalog", token=s_token)
+        self.assertEqual(st, 200)
+        self.assertTrue(len(s_cat["items"]) > 0)
+        self.assertTrue(all(it["grade"] == "Class 10" for it in s_cat["items"]))
+
+        st, s_qs = self._req("GET", "/api/questions?scope=verified", token=s_token)
+        self.assertEqual(st, 200)
+        self.assertTrue(len(s_qs["questions"]) > 0)
+        self.assertTrue(all(q["grade"] == "Class 10" for q in s_qs["questions"]))
+
+        # Even if student passes grade=All or another class, backend forces Class 10
+        st, s_qs_try = self._req("GET", "/api/questions?scope=verified&grade=Class+12", token=s_token)
+        self.assertEqual(st, 200)
+        self.assertTrue(all(q["grade"] == "Class 10" for q in s_qs_try["questions"]))
+
+        # Mock test start forces student's class (cannot start competitive or other class)
+        st, s_mock = self._req(
+            "POST",
+            "/api/mock-tests/start",
+            {
+                "exam_category": "competitive",
+                "exam_name": "General GK",
+                "grade": "All",
+                "medium": "en",
+                "subject": "all",
+                "topic": "all",
+                "num_questions": 5,
+            },
+            token=s_token,
+        )
+        self.assertEqual(st, 404)
+
+        # Student cannot self-escalate to teacher or change student_class via PATCH /api/auth/me
+        st, me_upd = self._req(
+            "PATCH",
+            "/api/auth/me",
+            {"user_category": "teacher", "student_class": "Class 12"},
+            token=s_token,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(me_upd["user"]["user_category"], "student")
+        self.assertEqual(me_upd["user"]["student_class"], "Class 10")
+
+        # 4. Teacher registration (no class needed) sees ALL classes & competitive exams
+        st, otp_t = self._req("POST", "/api/auth/send-otp", {"mobile_number": "9555444333", "purpose": "register"})
+        self.assertEqual(st, 200)
+        st, reg_t = self._req(
+            "POST",
+            "/api/auth/verify-otp-register",
+            {
+                "mobile_number": "9555444333",
+                "otp_code": otp_t["demo_otp"],
+                "username": "meera_teacher",
+                "display_name": "Meera Nair",
+                "user_category": "teacher",
+                "student_class": "Class 10",  # should be cleared for teachers
+                "preferred_medium": "en",
+                "password": "pass1234",
+            },
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(reg_t["user"]["user_category"], "teacher")
+        self.assertEqual(reg_t["user"]["student_class"], "")
+        self.assertEqual(reg_t["user"]["role"], "student")  # NOT admin privileges
+        t_token = reg_t["token"]
+        t_uid = reg_t["user"]["id"]
+
+        st, t_cat = self._req("GET", "/api/catalog", token=t_token)
+        self.assertEqual(st, 200)
+        grades_seen = {it["grade"] for it in t_cat["items"]}
+        self.assertIn("Class 10", grades_seen)
+        self.assertTrue(len(grades_seen) > 1)
+
+        st, s_stats = self._req("GET", "/api/stats", token=s_token)
+        st, t_stats = self._req("GET", "/api/stats", token=t_token)
+        self.assertGreater(t_stats["total_verified"], s_stats["total_verified"])
+
+        # Teacher still cannot access admin-only endpoints
+        st, _ = self._req("GET", "/api/admin/users", token=t_token)
+        self.assertEqual(st, 403)
+
+        # Admin can switch student to teacher and verify they now see all classes
+        st, adm_upd = self._req(
+            "PATCH",
+            f"/api/admin/users/{s_uid}",
+            {"user_category": "teacher"},
+            token=admin_token,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(adm_upd["user"]["user_category"], "teacher")
+        self.assertEqual(adm_upd["user"]["student_class"], "")
+        st, s_stats_after = self._req("GET", "/api/stats", token=s_token)
+        self.assertEqual(s_stats_after["total_verified"], t_stats["total_verified"])
+
+        # Clean up test users
+        self._req("DELETE", f"/api/admin/users/{s_uid}", token=admin_token)
+        self._req("DELETE", f"/api/admin/users/{t_uid}", token=admin_token)
+
 
 class SvlexamsaathiDefaultCatalogTestCase(unittest.TestCase):
     """Verify default DB init never seeds demo exams/students and drop_and_recreate_db resets cleanly."""
@@ -1596,6 +2007,21 @@ class SvlexamsaathiConfigAndPersistenceTestCase(unittest.TestCase):
             self.assertEqual(dispatch_email_otp("user@example.com", "112233", "register", webhook_cfg), "webhook")
             req_obj = mock_open.call_args[0][0]
             self.assertEqual(req_obj.full_url, "https://script.google.com/macros/s/test/exec")
+            self.assertIsNone(req_obj.get_header("Authorization"))
+            sent_payload = json.loads(req_obj.data.decode("utf-8"))
+            self.assertEqual(sent_payload["secret"], "sec123")
+            self.assertEqual(sent_payload["to"], "user@example.com")
+            self.assertEqual(sent_payload["otp_code"], "112233")
+
+        generic_webhook_cfg = AppConfig(
+            db_backend="sqlite", mysql_host="", mysql_port=3306, mysql_user="", mysql_password="", mysql_database="",
+            sqlite_path=Path("C:/svlexamsaathi_dev.db"), host="127.0.0.1", port=0,
+            email_webhook_url="https://mail-hook.example.com/send", email_webhook_key="sec123",
+        )
+        with patch("urllib.request.urlopen", return_value=_FakeResp()) as mock_open:
+            self.assertEqual(dispatch_email_otp("user@example.com", "112233", "register", generic_webhook_cfg), "webhook")
+            req_obj = mock_open.call_args[0][0]
+            self.assertEqual(req_obj.full_url, "https://mail-hook.example.com/send")
             self.assertEqual(req_obj.get_header("Authorization"), "Bearer sec123")
 
         err = urllib.error.HTTPError(
