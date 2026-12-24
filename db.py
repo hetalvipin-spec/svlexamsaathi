@@ -184,6 +184,8 @@ def _init_mysql_schema(cfg: AppConfig) -> None:
                 district VARCHAR(80) NOT NULL DEFAULT '',
                 state_name VARCHAR(80) NOT NULL DEFAULT '',
                 role ENUM('student', 'admin') NOT NULL DEFAULT 'student',
+                user_category ENUM('student', 'teacher') NOT NULL DEFAULT 'student',
+                student_class VARCHAR(40) NOT NULL DEFAULT '',
                 is_active TINYINT(1) NOT NULL DEFAULT 1,
                 blocked_until DATETIME NULL,
                 block_reason VARCHAR(255) NOT NULL DEFAULT '',
@@ -392,6 +394,10 @@ def _migrate_mysql_schema(cur, db_name: str) -> None:
         cur.execute("ALTER TABLE otp_codes MODIFY COLUMN mobile_number VARCHAR(160) NOT NULL")
     if "is_active" not in user_cols:
         cur.execute("ALTER TABLE users ADD COLUMN is_active TINYINT(1) NOT NULL DEFAULT 1 AFTER role")
+    if "user_category" not in user_cols:
+        cur.execute("ALTER TABLE users ADD COLUMN user_category ENUM('student', 'teacher') NOT NULL DEFAULT 'student' AFTER role")
+    if "student_class" not in user_cols:
+        cur.execute("ALTER TABLE users ADD COLUMN student_class VARCHAR(40) NOT NULL DEFAULT '' AFTER user_category")
     if "blocked_until" not in user_cols:
         cur.execute("ALTER TABLE users ADD COLUMN blocked_until DATETIME NULL AFTER is_active")
     if "block_reason" not in user_cols:
@@ -475,6 +481,8 @@ def _init_sqlite_schema(conn: DbConnection) -> None:
             district TEXT NOT NULL DEFAULT '',
             state_name TEXT NOT NULL DEFAULT '',
             role TEXT NOT NULL CHECK (role IN ('student', 'admin')),
+            user_category TEXT NOT NULL DEFAULT 'student',
+            student_class TEXT NOT NULL DEFAULT '',
             is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
             blocked_until TEXT,
             block_reason TEXT NOT NULL DEFAULT '',
@@ -617,6 +625,8 @@ def _init_sqlite_schema(conn: DbConnection) -> None:
         ("city", "TEXT NOT NULL DEFAULT ''"),
         ("district", "TEXT NOT NULL DEFAULT ''"),
         ("state_name", "TEXT NOT NULL DEFAULT ''"),
+        ("user_category", "TEXT NOT NULL DEFAULT 'student'"),
+        ("student_class", "TEXT NOT NULL DEFAULT ''"),
         ("updated_at", "TEXT"),
         ("sync_uuid", "TEXT"),
     ]:
@@ -664,6 +674,8 @@ def _init_postgres_schema(conn: DbConnection) -> None:
             district VARCHAR(80) NOT NULL DEFAULT '',
             state_name VARCHAR(80) NOT NULL DEFAULT '',
             role VARCHAR(16) NOT NULL DEFAULT 'student' CHECK (role IN ('student', 'admin')),
+            user_category VARCHAR(16) NOT NULL DEFAULT 'student',
+            student_class VARCHAR(40) NOT NULL DEFAULT '',
             is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
             blocked_until TIMESTAMP NULL,
             block_reason VARCHAR(255) NOT NULL DEFAULT '',
@@ -804,6 +816,8 @@ def _init_postgres_schema(conn: DbConnection) -> None:
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS city VARCHAR(80) NOT NULL DEFAULT ''",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS district VARCHAR(80) NOT NULL DEFAULT ''",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS state_name VARCHAR(80) NOT NULL DEFAULT ''",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS user_category VARCHAR(16) NOT NULL DEFAULT 'student'",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS student_class VARCHAR(40) NOT NULL DEFAULT ''",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP NULL",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS sync_uuid VARCHAR(36)",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_sync_uuid ON users(sync_uuid)",

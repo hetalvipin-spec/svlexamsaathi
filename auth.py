@@ -122,7 +122,7 @@ def get_user_by_token(conn, token: str) -> dict | None:
         """
         SELECT u.id, u.username, u.display_name, u.first_name, u.surname,
                u.mobile_number, u.email, u.city, u.district, u.state_name,
-               u.role, u.is_active, u.blocked_until, u.block_reason, u.preferred_medium, s.expires_at
+               u.role, u.user_category, u.student_class, u.is_active, u.blocked_until, u.block_reason, u.preferred_medium, s.expires_at
         FROM sessions s
         JOIN users u ON u.id = s.user_id
         WHERE s.token = ?
@@ -149,6 +149,8 @@ def get_user_by_token(conn, token: str) -> dict | None:
         "district": row.get("district") or "",
         "state_name": row.get("state_name") or "",
         "role": row["role"],
+        "user_category": row.get("user_category") or "student",
+        "student_class": row.get("student_class") or "",
         "is_active": True,
         "blocked_until": None,
         "block_reason": "",

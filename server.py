@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import hashlib
 import json
 import mimetypes
 import random
@@ -83,6 +84,55 @@ def _format_dt(val) -> str | None:
     return str(val)
 
 
+def _effective_class_lock(user: dict | None) -> str | None:
+    """Return assigned class (e.g. 'Class 9') if user is a class-assigned student, else None."""
+    if not user:
+        return None
+    if user.get("role") == "admin":
+        return None
+    if (user.get("user_category") or "student").strip().lower() == "teacher":
+        return None
+    cls = str(user.get("student_class") or "").strip()
+    if cls and cls.lower() != "all":
+        return cls
+    return None
+
+
+def _extract_user_category_and_class(
+    body: dict,
+    existing: dict | None = None,
+    *,
+    require_class_for_student: bool = False,
+    role: str = "student",
+) -> tuple[str, str]:
+    """Validate and normalize user_category ('student'|'teacher') and student_class."""
+    if "user_category" in body and body.get("user_category") is not None and str(body.get("user_category")).strip() != "":
+        cat = str(body.get("user_category")).strip().lower()
+        if cat not in {"student", "teacher"}:
+            raise ValidationError("user_category must be 'student' or 'teacher'.")
+    elif existing is not None:
+        cat = str(existing.get("user_category") or "student").strip().lower()
+        if cat not in {"student", "teacher"}:
+            cat = "student"
+    else:
+        cat = "student"
+
+    if role == "admin" or cat == "teacher":
+        return cat, ""
+
+    if "student_class" in body or "class_name" in body:
+        raw_cls = body.get("student_class") if "student_class" in body else body.get("class_name")
+        student_class = _clean_str(raw_cls, "Class", required=require_class_for_student, max_len=40)
+    elif existing is not None:
+        student_class = str(existing.get("student_class") or "").strip()
+    else:
+        student_class = ""
+
+    if require_class_for_student and (not student_class or student_class.lower() == "all"):
+        raise ValidationError("Please select a class for Student registration.")
+    return cat, student_class
+
+
 def _serialize_user(row: dict) -> dict:
     is_active = bool(row.get("is_active", 1))
     blocked_until = _format_dt(row.get("blocked_until"))
@@ -99,6 +149,8 @@ def _serialize_user(row: dict) -> dict:
         "district": row.get("district") or "",
         "state_name": row.get("state_name") or "",
         "role": row["role"],
+        "user_category": row.get("user_category") or "student",
+        "student_class": row.get("student_class") or "",
         "is_active": is_active,
         "blocked_until": blocked_until,
         "block_reason": row.get("block_reason") or "",
@@ -533,6 +585,10 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                 self._get_mock_history(conn)
                 return
 
+            if path == "/api/admin/mock-tests/history":
+                self._admin_get_mock_history(conn, qs)
+                return
+
             mock_detail_match = re.fullmatch(r"/api/mock-tests/(\d+)", path)
             if mock_detail_match:
                 self._get_mock_test_detail(conn, int(mock_detail_match.group(1)))
@@ -550,6 +606,10 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                 self._admin_template_excel(conn)
                 return
 
+            if path == "/api/questions/template.xlsx":
+                self._user_template_excel(conn)
+                return
+
             if path == "/api/sync/status":
                 self._sync_status(conn)
                 return
@@ -563,20 +623,28 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             conn.close()
 
     def _get_catalog(self, conn: DbConnection) -> None:
-        """Return verified question hierarchy for Mock Test selectors."""
+        """Return verified question hierarchy for Mock Test selectors (scoped to class for students)."""
+        user = self._current_user(conn)
+        class_lock = _effective_class_lock(user)
+        where_sql = "WHERE status = 'verified'"
+        params: list = []
+        if class_lock:
+            where_sql += " AND grade = ?"
+            params.append(class_lock)
         rows = conn.execute(
-            """
+            f"""
             SELECT exam_category, exam_name, state_name, grade, stream, subject, topic, difficulty, qtype,
                    (content_en IS NOT NULL) AS has_en,
                    (content_hi IS NOT NULL) AS has_hi,
                    (content_gu IS NOT NULL) AS has_gu,
                    COUNT(*) AS cnt
             FROM questions
-            WHERE status = 'verified'
+            {where_sql}
             GROUP BY exam_category, exam_name, state_name, grade, stream, subject, topic, difficulty, qtype,
                      (content_en IS NOT NULL), (content_hi IS NOT NULL), (content_gu IS NOT NULL)
             ORDER BY exam_category, exam_name, state_name, grade, stream, subject, topic, difficulty, qtype
-            """
+            """,
+            params,
         ).fetchall()
         for r in rows:
             r["has_en"] = bool(r["has_en"])
@@ -591,6 +659,10 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
 
         if scope == "verified":
             where_clauses.append("q.status = 'verified'")
+            class_lock = _effective_class_lock(self._current_user(conn))
+            if class_lock:
+                where_clauses.append("q.grade = ?")
+                params.append(class_lock)
         elif scope == "mine":
             user = self._require_user(conn)
             if not user:
@@ -717,22 +789,42 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             filename="svlexamsaathi_questions_template.xlsx",
         )
 
+    def _user_template_excel(self, conn: DbConnection) -> None:
+        user = self._require_user(conn)
+        if not user:
+            return
+        self._send_bytes(
+            HTTPStatus.OK,
+            build_template_xlsx(),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            filename="svlexamsaathi_questions_template.xlsx",
+        )
+
     def _get_stats(self, conn: DbConnection) -> None:
         user = self._current_user(conn)
+        class_lock = _effective_class_lock(user)
+        v_where = "WHERE status = 'verified'"
+        v_params: list = []
+        if class_lock:
+            v_where += " AND grade = ?"
+            v_params.append(class_lock)
 
         verified_rows = conn.execute(
-            "SELECT qtype, COUNT(*) AS cnt FROM questions WHERE status = 'verified' GROUP BY qtype"
+            f"SELECT qtype, COUNT(*) AS cnt FROM questions {v_where} GROUP BY qtype",
+            v_params,
         ).fetchall()
         by_type = {r["qtype"]: int(r["cnt"]) for r in verified_rows}
         total_verified = sum(by_type.values())
 
         by_exam_rows = conn.execute(
-            "SELECT exam_name, COUNT(*) AS cnt FROM questions WHERE status = 'verified' GROUP BY exam_name ORDER BY cnt DESC"
+            f"SELECT exam_name, COUNT(*) AS cnt FROM questions {v_where} GROUP BY exam_name ORDER BY cnt DESC",
+            v_params,
         ).fetchall()
         by_exam = {r["exam_name"]: int(r["cnt"]) for r in by_exam_rows}
 
         photo_row = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM questions WHERE status = 'verified' AND image_data IS NOT NULL AND image_data != ''"
+            f"SELECT COUNT(*) AS cnt FROM questions {v_where} AND image_data IS NOT NULL AND image_data != ''",
+            v_params,
         ).fetchone()
 
         result: dict = {
@@ -805,20 +897,28 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             return
         rows = conn.execute(
             """
-            SELECT id, exam_category, exam_name, state_name, grade, stream, medium, subject, topic,
+            SELECT id, user_id, exam_category, exam_name, state_name, grade, stream, medium, subject, topic,
                    total_questions, marks_per_question, negative_marks_per_wrong, total_marks, score,
                    correct_count, wrong_count, unanswered_count, time_taken_sec,
                    status, started_at, completed_at
             FROM mock_tests
             WHERE user_id = ? AND status = 'completed'
             ORDER BY completed_at DESC, id DESC
-            LIMIT 100
+            LIMIT 200
             """,
             (user["id"],),
         ).fetchall()
+        summary = self._summarize_mock_history_rows(rows)
+        self._send_json(HTTPStatus.OK, {"history": rows, "summary": summary})
+
+    @staticmethod
+    def _summarize_mock_history_rows(rows: list[dict]) -> dict:
         sum_score = 0
         sum_marks = 0
         pct_sum = 0.0
+        best_pct = None
+        total_time = 0
+        student_ids = set()
         for r in rows:
             r["started_at"] = _format_dt(r.get("started_at"))
             r["completed_at"] = _format_dt(r.get("completed_at"))
@@ -829,26 +929,100 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             sum_score += sc
             sum_marks += tm
             pct_sum += pct
+            total_time += int(r.get("time_taken_sec") or 0)
+            if best_pct is None or pct > best_pct:
+                best_pct = pct
+            if r.get("user_id") is not None:
+                student_ids.add(int(r["user_id"]))
         total_exams = len(rows)
-        summary = {
+        return {
             "total_exams": total_exams,
             "total_score": sum_score,
             "total_marks": sum_marks,
             "overall_percentage": round((sum_score / sum_marks) * 100, 1) if sum_marks > 0 else 0.0,
             "average_percentage": round(pct_sum / total_exams, 1) if total_exams > 0 else 0.0,
+            "best_percentage": best_pct if best_pct is not None else 0.0,
+            "total_time_sec": total_time,
+            "total_students": len(student_ids),
         }
+
+    def _admin_get_mock_history(self, conn: DbConnection, qs: dict) -> None:
+        admin = self._require_admin(conn)
+        if not admin:
+            return
+        where_clauses = ["m.status = 'completed'"]
+        params: list = []
+
+        raw_user_id = (qs.get("user_id", [""])[0] or "").strip()
+        if raw_user_id and raw_user_id.lower() != "all":
+            try:
+                uid = int(raw_user_id)
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid user_id filter."})
+                return
+            where_clauses.append("m.user_id = ?")
+            params.append(uid)
+
+        exam_cat = (qs.get("exam_category", [""])[0] or "").strip().lower()
+        if exam_cat and exam_cat != "all":
+            if exam_cat not in {"competitive", "school_exam"}:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid exam_category filter."})
+                return
+            where_clauses.append("m.exam_category = ?")
+            params.append(exam_cat)
+
+        search = (qs.get("search", [""])[0] or "").strip().lower()
+        if search:
+            where_clauses.append(
+                "(LOWER(COALESCE(u.display_name, '')) LIKE ? "
+                "OR LOWER(COALESCE(u.username, '')) LIKE ? "
+                "OR LOWER(COALESCE(m.exam_name, '')) LIKE ? "
+                "OR LOWER(COALESCE(m.subject, '')) LIKE ? "
+                "OR LOWER(COALESCE(m.topic, '')) LIKE ? "
+                "OR LOWER(COALESCE(m.state_name, '')) LIKE ? "
+                "OR LOWER(COALESCE(m.grade, '')) LIKE ?)"
+            )
+            like_term = f"%{search}%"
+            params.extend([like_term] * 7)
+
+        where_sql = "WHERE " + " AND ".join(where_clauses)
+        rows = conn.execute(
+            f"""
+            SELECT m.id, m.user_id, u.display_name AS user_display_name, u.username AS user_username,
+                   u.role AS user_role,
+                   m.exam_category, m.exam_name, m.state_name, m.grade, m.stream, m.medium, m.subject, m.topic,
+                   m.total_questions, m.marks_per_question, m.negative_marks_per_wrong, m.total_marks, m.score,
+                   m.correct_count, m.wrong_count, m.unanswered_count, m.time_taken_sec,
+                   m.status, m.started_at, m.completed_at
+            FROM mock_tests m
+            LEFT JOIN users u ON u.id = m.user_id
+            {where_sql}
+            ORDER BY m.completed_at DESC, m.id DESC
+            LIMIT 500
+            """,
+            params,
+        ).fetchall()
+        summary = self._summarize_mock_history_rows(rows)
         self._send_json(HTTPStatus.OK, {"history": rows, "summary": summary})
 
     def _get_mock_test_detail(self, conn: DbConnection, mock_test_id: int) -> None:
         user = self._require_user(conn)
         if not user:
             return
-        test_row = conn.execute("SELECT * FROM mock_tests WHERE id = ?", (mock_test_id,)).fetchone()
+        test_row = conn.execute(
+            """
+            SELECT m.*, u.display_name AS user_display_name, u.username AS user_username
+            FROM mock_tests m
+            LEFT JOIN users u ON u.id = m.user_id
+            WHERE m.id = ?
+            """,
+            (mock_test_id,),
+        ).fetchone()
         if test_row is None:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Mock test not found."})
             return
-        if test_row["user_id"] is not None and test_row["user_id"] != user["id"] and user["role"] != "admin":
-            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Access denied."})
+        if user["role"] != "admin" and test_row["user_id"] != user["id"]:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Access denied. You can only view your own exam history."})
             return
         if test_row["status"] != "completed":
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Mock test is not completed yet."})
@@ -901,6 +1075,9 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             {
                 "result": {
                     "mock_test_id": mock_test_id,
+                    "user_id": test_row.get("user_id"),
+                    "user_display_name": test_row.get("user_display_name"),
+                    "user_username": test_row.get("user_username"),
                     "exam_category": test_row["exam_category"],
                     "exam_name": test_row["exam_name"],
                     "state_name": test_row.get("state_name") or "all",
@@ -928,7 +1105,7 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
     _ADMIN_USER_SELECT = """
         SELECT u.id, u.username, u.display_name, u.first_name, u.surname,
                u.mobile_number, u.email, u.city, u.district, u.state_name,
-               u.role, u.is_active, u.blocked_until, u.block_reason, u.preferred_medium, u.created_at,
+               u.role, u.user_category, u.student_class, u.is_active, u.blocked_until, u.block_reason, u.preferred_medium, u.created_at,
                (SELECT COUNT(*) FROM questions q WHERE q.author_id = u.id) AS questions_count,
                (SELECT COUNT(*) FROM mock_tests m WHERE m.user_id = u.id) AS mock_tests_count
         FROM users u
@@ -989,6 +1166,9 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             if path == "/api/questions":
                 self._create_question(conn)
                 return
+            if path == "/api/questions/import-excel":
+                self._user_import_excel(conn)
+                return
             if path == "/api/attempts":
                 self._record_attempt(conn)
                 return
@@ -1003,6 +1183,9 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                 return
             if path == "/api/admin/questions/delete-bulk":
                 self._admin_delete_bulk(conn)
+                return
+            if path == "/api/admin/mock-tests/delete-bulk":
+                self._admin_delete_mock_tests_bulk(conn)
                 return
             if path == "/api/admin/questions/import-excel":
                 self._admin_import_excel(conn)
@@ -1207,6 +1390,13 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         if preferred_medium not in {"en", "hi", "gu"}:
             raise ValidationError("preferred_medium must be 'en', 'hi', or 'gu'.")
 
+        explicit_category = "user_category" in body and str(body.get("user_category") or "").strip() != ""
+        user_category, student_class = _extract_user_category_and_class(
+            body,
+            require_class_for_student=explicit_category,
+            role="student",
+        )
+
         if require_otp:
             if not mobile_number and not email:
                 raise ValidationError("Email address or mobile number is required for OTP verification.")
@@ -1231,9 +1421,9 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                 INSERT INTO users (
                     username, display_name, first_name, surname,
                     mobile_number, email, city, district, state_name,
-                    role, is_active, preferred_medium, password_hash, salt, created_at, updated_at, sync_uuid
+                    role, user_category, student_class, is_active, preferred_medium, password_hash, salt, created_at, updated_at, sync_uuid
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'student', 1, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'student', ?, ?, 1, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     username,
@@ -1245,6 +1435,8 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                     profile["city"],
                     profile["district"],
                     profile["state_name"],
+                    user_category,
+                    student_class,
                     preferred_medium,
                     pw_hash,
                     salt,
@@ -1273,6 +1465,8 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             "district": profile["district"],
             "state_name": profile["state_name"],
             "role": "student",
+            "user_category": user_category,
+            "student_class": student_class,
             "is_active": True,
             "preferred_medium": preferred_medium,
         }
@@ -1340,7 +1534,7 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             """
             SELECT id, username, display_name, first_name, surname,
                    mobile_number, email, city, district, state_name,
-                   role, is_active, blocked_until, block_reason, preferred_medium, password_hash, salt
+                   role, user_category, student_class, is_active, blocked_until, block_reason, preferred_medium, password_hash, salt
             FROM users
             WHERE username = ? OR mobile_number = ? OR email = ?
             """,
@@ -1367,6 +1561,8 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             "district": row.get("district") or "",
             "state_name": row.get("state_name") or "",
             "role": row["role"],
+            "user_category": row.get("user_category") or "student",
+            "student_class": row.get("student_class") or "",
             "is_active": True,
             "preferred_medium": row["preferred_medium"],
         }
@@ -1395,6 +1591,11 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         if len(password) < 6:
             raise ValidationError("Password must be at least 6 characters.")
 
+        user_category, student_class = _extract_user_category_and_class(
+            body,
+            require_class_for_student=False,
+            role=role,
+        )
         pw_hash, salt = hash_password(password)
         now = utc_now_str()
         user_uuid = str(uuid.uuid4())
@@ -1404,9 +1605,9 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                 INSERT INTO users (
                     username, display_name, first_name, surname,
                     mobile_number, email, city, district, state_name,
-                    role, is_active, preferred_medium, password_hash, salt, created_at, updated_at, sync_uuid
+                    role, user_category, student_class, is_active, preferred_medium, password_hash, salt, created_at, updated_at, sync_uuid
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     username,
@@ -1419,6 +1620,8 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                     profile["district"],
                     profile["state_name"],
                     role,
+                    user_category,
+                    student_class,
                     1 if is_active else 0,
                     preferred_medium,
                     pw_hash,
@@ -1437,12 +1640,162 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         row = self._fetch_admin_user_by_id(conn, cur.lastrowid)
         self._send_json(HTTPStatus.CREATED, {"user": _serialize_user(row)})
 
+    _GENERIC_OBJECTIVE_PROMPTS = frozenset(
+        {
+            "choose the correct option",
+            "choose the correct option.",
+            "choose the correct statement",
+            "choose the correct statement.",
+            "which of the following is correct",
+            "which of the following is correct?",
+            "find the odd one out",
+            "find the odd one out.",
+            "identify the correct statement",
+            "identify the correct statement.",
+        }
+    )
+
+    @staticmethod
+    def _norm_question_text(val: str | None) -> str:
+        return re.sub(r"\s+", " ", (val or "").strip()).casefold()
+
+    @classmethod
+    def _question_dedup_keys(
+        cls,
+        qtype: str,
+        content_en,
+        content_hi,
+        content_gu,
+        image_data: str | None,
+    ) -> set[tuple]:
+        qt = (qtype or "objective").strip().lower()
+        img_key = hashlib.sha256(image_data.strip().encode("utf-8")).hexdigest() if image_data else ""
+        keys: set[tuple] = set()
+        for lang, raw_block in (("en", content_en), ("hi", content_hi), ("gu", content_gu)):
+            block = _decode_json_col(raw_block)
+            if not isinstance(block, dict):
+                continue
+            prompt = cls._norm_question_text(block.get("prompt"))
+            if not prompt:
+                continue
+            if qt == "matching":
+                pairs = tuple(
+                    sorted(
+                        (
+                            cls._norm_question_text(p.get("left")),
+                            cls._norm_question_text(p.get("right")),
+                        )
+                        for p in (block.get("pairs") or [])
+                        if isinstance(p, dict)
+                    )
+                )
+                keys.add((qt, lang, prompt, img_key, pairs))
+            elif qt == "objective" and prompt in cls._GENERIC_OBJECTIVE_PROMPTS:
+                opts = tuple(sorted(cls._norm_question_text(o) for o in (block.get("options") or [])))
+                keys.add((qt, lang, prompt, img_key, opts))
+            else:
+                keys.add((qt, lang, prompt, img_key))
+        return keys
+
+    @classmethod
+    def _register_dedup_keys(
+        cls,
+        dedup_index: dict[tuple, int],
+        question_id: int,
+        qtype: str,
+        content_en,
+        content_hi,
+        content_gu,
+        image_data: str | None,
+        replace_existing: bool = False,
+    ) -> None:
+        if replace_existing:
+            stale = [k for k, qid in dedup_index.items() if qid == question_id]
+            for k in stale:
+                del dedup_index[k]
+        for k in cls._question_dedup_keys(qtype, content_en, content_hi, content_gu, image_data):
+            dedup_index.setdefault(k, int(question_id))
+
+    @classmethod
+    def _build_dedup_index(cls, conn: DbConnection) -> dict[tuple, int]:
+        rows = conn.execute(
+            "SELECT id, qtype, image_data, content_en, content_hi, content_gu FROM questions ORDER BY id ASC"
+        ).fetchall()
+        idx: dict[tuple, int] = {}
+        for r in rows:
+            cls._register_dedup_keys(
+                idx,
+                int(r["id"]),
+                r["qtype"],
+                r.get("content_en"),
+                r.get("content_hi"),
+                r.get("content_gu"),
+                r.get("image_data"),
+            )
+        return idx
+
+    @classmethod
+    def _find_duplicate_question_id(
+        cls,
+        conn: DbConnection,
+        normalized: dict,
+        exclude_id: int | None = None,
+        dedup_index: dict[tuple, int] | None = None,
+    ) -> int | None:
+        keys = cls._question_dedup_keys(
+            normalized["qtype"],
+            normalized["content_en"],
+            normalized["content_hi"],
+            normalized["content_gu"],
+            normalized["image_data"],
+        )
+        if not keys:
+            return None
+        if dedup_index is not None:
+            for k in keys:
+                found_id = dedup_index.get(k)
+                if found_id is not None and (exclude_id is None or int(found_id) != int(exclude_id)):
+                    return int(found_id)
+            return None
+
+        rows = conn.execute(
+            "SELECT id, qtype, image_data, content_en, content_hi, content_gu FROM questions ORDER BY id ASC"
+        ).fetchall()
+        for r in rows:
+            rid = int(r["id"])
+            if exclude_id is not None and rid == int(exclude_id):
+                continue
+            existing_keys = cls._question_dedup_keys(
+                r["qtype"],
+                r.get("content_en"),
+                r.get("content_hi"),
+                r.get("content_gu"),
+                r.get("image_data"),
+            )
+            if keys & existing_keys:
+                return rid
+        return None
+
     def _create_question(self, conn: DbConnection) -> None:
         user = self._require_user(conn)
         if not user:
             return
         body = self._read_json_body()
         normalized = validate_question_payload(body)
+        class_lock = _effective_class_lock(user)
+        if class_lock:
+            normalized["grade"] = class_lock
+
+        dup_id = self._find_duplicate_question_id(conn, normalized)
+        if dup_id is not None:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {
+                    "error": f"This question already exists (Question #{dup_id}). Duplicate questions are not stored.",
+                    "duplicate_id": dup_id,
+                },
+            )
+            return
 
         publish_now = user["role"] == "admin" and bool(body.get("publish_immediately"))
         status = "verified" if publish_now else "pending"
@@ -1637,10 +1990,100 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         conn.commit()
         self._send_json(HTTPStatus.OK, {"ok": True, "deleted_count": existing_count})
 
+    def _require_admin_history_delete(self, conn: DbConnection) -> dict | None:
+        user = self._require_user(conn)
+        if user is None:
+            return None
+        if user["role"] != "admin":
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Only Admin can delete exam history."})
+            return None
+        return user
+
+    def _admin_delete_mock_tests_bulk(self, conn: DbConnection) -> None:
+        admin = self._require_admin_history_delete(conn)
+        if not admin:
+            return
+        body = self._read_json_body()
+        mode = str(body.get("mode") or "ids").strip().lower()
+
+        if mode == "all":
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM mock_tests WHERE status = 'completed'").fetchone()
+            deleted_count = int(row["cnt"] or 0) if row else 0
+            conn.execute(
+                "DELETE FROM mock_test_answers WHERE mock_test_id IN (SELECT id FROM mock_tests WHERE status = 'completed')"
+            )
+            conn.execute("DELETE FROM mock_tests WHERE status = 'completed'")
+            conn.commit()
+            self._send_json(HTTPStatus.OK, {"ok": True, "deleted_count": deleted_count})
+            return
+
+        if mode == "user":
+            raw_uid = body.get("user_id")
+            if not isinstance(raw_uid, int) or isinstance(raw_uid, bool):
+                raise ValidationError("user_id must be an integer.")
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM mock_tests WHERE user_id = ? AND status = 'completed'",
+                (raw_uid,),
+            ).fetchone()
+            deleted_count = int(row["cnt"] or 0) if row else 0
+            conn.execute(
+                "DELETE FROM mock_test_answers WHERE mock_test_id IN (SELECT id FROM mock_tests WHERE user_id = ? AND status = 'completed')",
+                (raw_uid,),
+            )
+            conn.execute("DELETE FROM mock_tests WHERE user_id = ? AND status = 'completed'", (raw_uid,))
+            conn.commit()
+            self._send_json(HTTPStatus.OK, {"ok": True, "deleted_count": deleted_count})
+            return
+
+        if mode != "ids":
+            raise ValidationError("mode must be 'ids', 'user', or 'all'.")
+
+        raw_ids = body.get("mock_test_ids")
+        if not isinstance(raw_ids, list) or not raw_ids or len(raw_ids) > 5000:
+            raise ValidationError("mock_test_ids must be a non-empty list of up to 5000 IDs.")
+        t_ids = []
+        for tid in raw_ids:
+            if not isinstance(tid, int) or isinstance(tid, bool):
+                raise ValidationError("All mock_test_ids must be integers.")
+            t_ids.append(tid)
+
+        unique_ids = list(dict.fromkeys(t_ids))
+        deleted_count = 0
+        for idx in range(0, len(unique_ids), 400):
+            chunk = unique_ids[idx : idx + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT id FROM mock_tests WHERE id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            deleted_count += len(rows)
+            if rows:
+                conn.execute(f"DELETE FROM mock_test_answers WHERE mock_test_id IN ({placeholders})", chunk)
+                conn.execute(f"DELETE FROM mock_tests WHERE id IN ({placeholders})", chunk)
+        conn.commit()
+        self._send_json(HTTPStatus.OK, {"ok": True, "deleted_count": deleted_count})
+
     def _admin_import_excel(self, conn: DbConnection) -> None:
         admin = self._require_admin(conn)
         if not admin:
             return
+        self._import_excel_for_user(conn, admin, allow_admin_updates=True)
+
+    def _user_import_excel(self, conn: DbConnection) -> None:
+        user = self._require_user(conn)
+        if not user:
+            return
+        forced_status = None if user["role"] == "admin" else "pending"
+        self._import_excel_for_user(conn, user, allow_admin_updates=False, forced_status=forced_status)
+
+    def _import_excel_for_user(
+        self,
+        conn: DbConnection,
+        user: dict,
+        *,
+        allow_admin_updates: bool,
+        forced_status: str | None = None,
+    ) -> None:
         body = self._read_json_body(max_bytes=MAX_EXCEL_IMPORT_BYTES)
         b64 = str(body.get("file_base64") or "").strip()
         if not b64:
@@ -1652,7 +2095,7 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         except Exception as exc:
             raise ValidationError("Invalid base64 Excel payload.") from exc
 
-        default_status = str(body.get("default_status") or "pending").strip().lower()
+        default_status = forced_status or str(body.get("default_status") or "pending").strip().lower()
         if default_status not in {"pending", "verified", "rejected"}:
             raise ValidationError("default_status must be 'pending', 'verified', or 'rejected'.")
 
@@ -1667,15 +2110,17 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         now = utc_now_str()
         inserted = 0
         updated = 0
+        duplicates_skipped = 0
         errors = list(parse_errors)
+        dedup_index = self._build_dedup_index(conn)
 
         for item in items:
             norm = item["normalized"]
-            status = item["status"]
-            note = item["admin_note"]
-            verified_by = admin["id"] if status != "pending" else None
-            verified_at = now if status != "pending" else None
-            existing_id = item["existing_id"]
+            status = forced_status or item["status"]
+            note = item["admin_note"] if user["role"] == "admin" else ""
+            verified_by = user["id"] if status != "pending" and user["role"] == "admin" else None
+            verified_at = now if status != "pending" and user["role"] == "admin" else None
+            existing_id = item["existing_id"] if allow_admin_updates else None
 
             found = (
                 conn.execute("SELECT id FROM questions WHERE id = ?", (existing_id,)).fetchone()
@@ -1683,6 +2128,13 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                 else None
             )
             if found is not None:
+                dup_id = self._find_duplicate_question_id(conn, norm, exclude_id=existing_id, dedup_index=dedup_index)
+                if dup_id is not None:
+                    duplicates_skipped += 1
+                    errors.append(
+                        f"Row {item['row_num']}: Duplicate question — already exists (Question #{dup_id}). Not stored."
+                    )
+                    continue
                 conn.execute(
                     """
                     UPDATE questions
@@ -1715,9 +2167,26 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                         existing_id,
                     ),
                 )
+                self._register_dedup_keys(
+                    dedup_index,
+                    existing_id,
+                    norm["qtype"],
+                    norm["content_en"],
+                    norm["content_hi"],
+                    norm["content_gu"],
+                    norm["image_data"],
+                    replace_existing=True,
+                )
                 updated += 1
             else:
-                conn.execute(
+                dup_id = self._find_duplicate_question_id(conn, norm, dedup_index=dedup_index)
+                if dup_id is not None:
+                    duplicates_skipped += 1
+                    errors.append(
+                        f"Row {item['row_num']}: Duplicate question — already exists (Question #{dup_id}). Not stored."
+                    )
+                    continue
+                cur = conn.execute(
                     """
                     INSERT INTO questions (
                         author_id, qtype, exam_category, exam_name, state_name, grade, stream, subject, topic,
@@ -1726,7 +2195,7 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        admin["id"],
+                        user["id"],
                         norm["qtype"],
                         norm["exam_category"],
                         norm["exam_name"],
@@ -1750,6 +2219,15 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                         str(uuid.uuid4()),
                     ),
                 )
+                self._register_dedup_keys(
+                    dedup_index,
+                    int(cur.lastrowid),
+                    norm["qtype"],
+                    norm["content_en"],
+                    norm["content_hi"],
+                    norm["content_gu"],
+                    norm["image_data"],
+                )
                 inserted += 1
 
         conn.commit()
@@ -1759,6 +2237,7 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                 "ok": True,
                 "inserted": inserted,
                 "updated": updated,
+                "duplicates_skipped": duplicates_skipped,
                 "error_count": len(errors),
                 "errors": errors[:25],
             },
@@ -1792,6 +2271,9 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         user = self._current_user(conn)
         body = self._read_json_body()
         params = validate_mock_start_payload(body)
+        class_lock = _effective_class_lock(user)
+        if class_lock:
+            params["grade"] = class_lock
 
         if params["medium"] == "all":
             where = [
@@ -2009,6 +2491,9 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             {
                 "result": {
                     "mock_test_id": mock_test_id,
+                    "user_id": test_row.get("user_id"),
+                    "user_display_name": test_row.get("user_display_name"),
+                    "user_username": test_row.get("user_username"),
                     "exam_category": test_row["exam_category"],
                     "exam_name": test_row["exam_name"],
                     "state_name": test_row.get("state_name") or "all",
@@ -2075,6 +2560,19 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
 
             body = self._read_json_body()
             normalized = validate_question_payload(body)
+            class_lock = _effective_class_lock(user)
+            if class_lock:
+                normalized["grade"] = class_lock
+            dup_id = self._find_duplicate_question_id(conn, normalized, exclude_id=question_id)
+            if dup_id is not None:
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {
+                        "error": f"Another question (#{dup_id}) already exists with the same content. Duplicate questions are not stored.",
+                        "duplicate_id": dup_id,
+                    },
+                )
+                return
             now = utc_now_str()
             new_status = existing["status"] if is_admin else "pending"
             new_note = existing["admin_note"] if is_admin else ""
@@ -2225,6 +2723,13 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             if target_user_id == admin["id"] and role != "admin":
                 raise ValidationError("You cannot remove your own Admin role.")
 
+        user_category, student_class = _extract_user_category_and_class(
+            body,
+            existing=existing,
+            require_class_for_student=False,
+            role=role,
+        )
+
         is_active = bool(existing["is_active"])
         blocked_until = existing.get("blocked_until")
         block_reason = str(existing.get("block_reason") or "")
@@ -2299,7 +2804,7 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                 UPDATE users
                 SET username = ?, display_name = ?, first_name = ?, surname = ?,
                     mobile_number = ?, email = ?, city = ?, district = ?, state_name = ?,
-                    role = ?, is_active = ?, blocked_until = ?, block_reason = ?,
+                    role = ?, user_category = ?, student_class = ?, is_active = ?, blocked_until = ?, block_reason = ?,
                     preferred_medium = ?, password_hash = ?, salt = ?, updated_at = ?
                 WHERE id = ?
                 """,
@@ -2314,6 +2819,8 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                     profile["district"],
                     profile["state_name"],
                     role,
+                    user_category,
+                    student_class,
                     1 if is_active else 0,
                     blocked_until,
                     block_reason,
@@ -2408,6 +2915,22 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                 conn.execute("DELETE FROM users WHERE id = ?", (target_id,))
                 conn.commit()
                 self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+
+            mt_match = re.fullmatch(r"/api/(?:admin/)?mock-tests/(\d+)", parsed.path)
+            if mt_match:
+                admin = self._require_admin_history_delete(conn)
+                if not admin:
+                    return
+                mock_test_id = int(mt_match.group(1))
+                existing = conn.execute("SELECT id FROM mock_tests WHERE id = ?", (mock_test_id,)).fetchone()
+                if existing is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Exam history record not found."})
+                    return
+                conn.execute("DELETE FROM mock_test_answers WHERE mock_test_id = ?", (mock_test_id,))
+                conn.execute("DELETE FROM mock_tests WHERE id = ?", (mock_test_id,))
+                conn.commit()
+                self._send_json(HTTPStatus.OK, {"ok": True, "deleted_id": mock_test_id})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found."})

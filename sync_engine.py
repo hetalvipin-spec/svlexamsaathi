@@ -59,6 +59,8 @@ def _user_hash(u: dict) -> str:
         "district": u.get("district") or "",
         "state_name": u.get("state_name") or "",
         "role": u.get("role") or "student",
+        "user_category": u.get("user_category") or "student",
+        "student_class": u.get("student_class") or "",
         "is_active": int(bool(u.get("is_active", 1))),
         "blocked_until": _dt_str(u.get("blocked_until")),
         "block_reason": u.get("block_reason") or "",
@@ -135,7 +137,7 @@ def _fetch_all_users_for_sync(conn: DbConnection, since: str = "") -> list[dict]
         rows = conn.execute(
             """
             SELECT id, username, display_name, first_name, surname, mobile_number, email,
-                   city, district, state_name, role, is_active, blocked_until, block_reason,
+                   city, district, state_name, role, user_category, student_class, is_active, blocked_until, block_reason,
                    preferred_medium, password_hash, salt, created_at, updated_at, sync_uuid
             FROM users
             WHERE updated_at >= ? OR created_at >= ?
@@ -147,7 +149,7 @@ def _fetch_all_users_for_sync(conn: DbConnection, since: str = "") -> list[dict]
         rows = conn.execute(
             """
             SELECT id, username, display_name, first_name, surname, mobile_number, email,
-                   city, district, state_name, role, is_active, blocked_until, block_reason,
+                   city, district, state_name, role, user_category, student_class, is_active, blocked_until, block_reason,
                    preferred_medium, password_hash, salt, created_at, updated_at, sync_uuid
             FROM users
             ORDER BY id ASC
@@ -170,6 +172,8 @@ def _fetch_all_users_for_sync(conn: DbConnection, since: str = "") -> list[dict]
                 "district": r.get("district") or "",
                 "state_name": r.get("state_name") or "",
                 "role": r["role"],
+                "user_category": r.get("user_category") or "student",
+                "student_class": r.get("student_class") or "",
                 "is_active": bool(r.get("is_active", 1)),
                 "blocked_until": _dt_str(r.get("blocked_until")) or None,
                 "block_reason": r.get("block_reason") or "",
@@ -347,7 +351,7 @@ def apply_sync_bundle(conn: DbConnection, bundle: dict) -> dict:
                 UPDATE users
                 SET username = ?, display_name = ?, first_name = ?, surname = ?,
                     mobile_number = ?, email = ?, city = ?, district = ?, state_name = ?,
-                    role = ?, is_active = ?, blocked_until = ?, block_reason = ?,
+                    role = ?, user_category = ?, student_class = ?, is_active = ?, blocked_until = ?, block_reason = ?,
                     preferred_medium = ?, password_hash = ?, salt = ?, updated_at = ?, sync_uuid = ?
                 WHERE id = ?
                 """,
@@ -362,6 +366,8 @@ def apply_sync_bundle(conn: DbConnection, bundle: dict) -> dict:
                     u.get("district") or "",
                     u.get("state_name") or "",
                     u.get("role") or "student",
+                    u.get("user_category") or "student",
+                    u.get("student_class") or "",
                     1 if u.get("is_active", True) else 0,
                     _dt_str(u.get("blocked_until")) or None,
                     u.get("block_reason") or "",
@@ -380,9 +386,9 @@ def apply_sync_bundle(conn: DbConnection, bundle: dict) -> dict:
                 INSERT INTO users (
                     username, display_name, first_name, surname,
                     mobile_number, email, city, district, state_name,
-                    role, is_active, blocked_until, block_reason,
+                    role, user_category, student_class, is_active, blocked_until, block_reason,
                     preferred_medium, password_hash, salt, created_at, updated_at, sync_uuid
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     username,
@@ -395,6 +401,8 @@ def apply_sync_bundle(conn: DbConnection, bundle: dict) -> dict:
                     u.get("district") or "",
                     u.get("state_name") or "",
                     u.get("role") or "student",
+                    u.get("user_category") or "student",
+                    u.get("student_class") or "",
                     1 if u.get("is_active", True) else 0,
                     _dt_str(u.get("blocked_until")) or None,
                     u.get("block_reason") or "",
@@ -586,14 +594,43 @@ def _delete_local_state(conn: DbConnection, entity_type: str, sync_uuid: str) ->
     )
 
 
-def _refresh_local_state_for_pulled(conn: DbConnection) -> None:
-    """Update sync_local_state hashes for all current rows after a remote pull."""
-    users = _fetch_all_users_for_sync(conn)
-    for u in users:
-        _upsert_local_state(conn, "user", u["sync_uuid"], u["id"], _user_hash(u), u["updated_at"])
-    questions = _fetch_all_questions_for_sync(conn)
-    for q in questions:
-        _upsert_local_state(conn, "question", q["sync_uuid"], q["id"], _question_hash(q), q["updated_at"])
+def _refresh_local_state_for_pulled(
+    conn: DbConnection,
+    user_snapshots: dict[str, tuple[int, str, str]] | None = None,
+    question_snapshots: dict[str, tuple[int, str, str]] | None = None,
+    pulled_user_uuids: set[str] | None = None,
+    pulled_question_uuids: set[str] | None = None,
+) -> None:
+    """Update sync_local_state hashes only for rows seen in Step 1 or pulled in Step 2.
+
+    Prevents a race condition where rows inserted directly into the local DB while an
+    HTTP pull/push is in flight get marked as synced without ever being pushed.
+    """
+    if user_snapshots is None and pulled_user_uuids is None:
+        users = _fetch_all_users_for_sync(conn)
+        for u in users:
+            _upsert_local_state(conn, "user", u["sync_uuid"], u["id"], _user_hash(u), u["updated_at"])
+    else:
+        for su, (uid, h, upd) in (user_snapshots or {}).items():
+            if not (pulled_user_uuids and su in pulled_user_uuids):
+                _upsert_local_state(conn, "user", su, uid, h, upd)
+        if pulled_user_uuids:
+            for u in _fetch_all_users_for_sync(conn):
+                if u["sync_uuid"] in pulled_user_uuids:
+                    _upsert_local_state(conn, "user", u["sync_uuid"], u["id"], _user_hash(u), u["updated_at"])
+
+    if question_snapshots is None and pulled_question_uuids is None:
+        questions = _fetch_all_questions_for_sync(conn)
+        for q in questions:
+            _upsert_local_state(conn, "question", q["sync_uuid"], q["id"], _question_hash(q), q["updated_at"])
+    else:
+        for su, (qid, h, upd) in (question_snapshots or {}).items():
+            if not (pulled_question_uuids and su in pulled_question_uuids):
+                _upsert_local_state(conn, "question", su, qid, h, upd)
+        if pulled_question_uuids:
+            for q in _fetch_all_questions_for_sync(conn):
+                if q["sync_uuid"] in pulled_question_uuids:
+                    _upsert_local_state(conn, "question", q["sync_uuid"], q["id"], _question_hash(q), q["updated_at"])
 
 
 def _http_sync_request(
@@ -671,6 +708,7 @@ def sync_once(
 
         dirty_users: list[dict] = []
         seen_user_uuids: set[str] = set()
+        seen_user_snapshots: dict[str, tuple[int, str, str]] = {}
         for u in local_users:
             su = u["sync_uuid"]
             seen_user_uuids.add(su)
@@ -684,9 +722,11 @@ def sync_once(
                     u["updated_at"] = bumped
                     conn.execute("UPDATE users SET updated_at = ? WHERE id = ?", (bumped, u["id"]))
                 dirty_users.append(u)
+            seen_user_snapshots[su] = (u["id"], h, u["updated_at"])
 
         dirty_questions: list[dict] = []
         seen_q_uuids: set[str] = set()
+        seen_q_snapshots: dict[str, tuple[int, str, str]] = {}
         for q in local_questions:
             su = q["sync_uuid"]
             seen_q_uuids.add(su)
@@ -699,6 +739,7 @@ def sync_once(
                     q["updated_at"] = bumped
                     conn.execute("UPDATE questions SET updated_at = ? WHERE id = ?", (bumped, q["id"]))
                 dirty_questions.append(q)
+            seen_q_snapshots[su] = (q["id"], h, q["updated_at"])
 
         # Detect rows deleted directly in local SQL (present in sync_local_state but missing now)
         local_tombstones: list[dict] = []
@@ -772,8 +813,18 @@ def sync_once(
 
             _set_meta(conn, "sync_last_push_at", last_server_time)
 
-        # 4. Refresh sync_local_state hashes for all current rows so clean rows aren't re-pushed
-        _refresh_local_state_for_pulled(conn)
+        # 4. Refresh sync_local_state hashes only for rows seen in Step 1 or pulled in Step 2
+        pulled_user_uuids = {u.get("sync_uuid") for u in (remote_bundle.get("users") or []) if u.get("sync_uuid")}
+        pulled_q_uuids = {q.get("sync_uuid") for q in (remote_bundle.get("questions") or []) if q.get("sync_uuid")}
+        dirty_user_uuids = {u["sync_uuid"] for u in dirty_users}
+        dirty_q_uuids = {q["sync_uuid"] for q in dirty_questions}
+        _refresh_local_state_for_pulled(
+            conn,
+            user_snapshots=seen_user_snapshots,
+            question_snapshots=seen_q_snapshots,
+            pulled_user_uuids=pulled_user_uuids - dirty_user_uuids,
+            pulled_question_uuids=pulled_q_uuids - dirty_q_uuids,
+        )
         # Clean up any stale sync_local_state entries deleted by remote pull
         cur_u = {r["sync_uuid"] for r in conn.execute("SELECT sync_uuid FROM users").fetchall()}
         cur_q = {r["sync_uuid"] for r in conn.execute("SELECT sync_uuid FROM questions").fetchall()}
