@@ -76,7 +76,9 @@
     },
     adminExcelBanner: null,
     adminExcelDefaultStatus: "verified",
+    adminExcelUploading: false,
     userExcelBanner: null,
+    userExcelUploading: false,
     submitBanner: null,
     mockHistory: [],
     mockSummary: null,
@@ -1650,8 +1652,12 @@
     if (res.duplicates_skipped) parts.push(`${res.duplicates_skipped} duplicate skipped`);
     const otherErr = Math.max(0, (res.error_count || 0) - (res.duplicates_skipped || 0));
     if (otherErr) parts.push(`${otherErr} invalid skipped`);
+    const onlyDuplicates = (res.inserted || 0) === 0 && (res.updated || 0) === 0 && (res.duplicates_skipped || 0) > 0 && otherErr === 0;
+    const prefix = onlyDuplicates
+      ? "Duplicate check blocked upload (no changes saved): "
+      : "Excel upload complete: ";
     return {
-      summary: `Excel upload complete: ${parts.join(", ")}.`,
+      summary: `${prefix}${parts.join(", ")}.`,
       errorCount: res.error_count || 0,
       errors: res.errors || []
     };
@@ -1678,9 +1684,9 @@
           <div style="font-size:0.85rem;font-weight:700">📊 Bulk Upload Questions via Excel (.xlsx)</div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <button type="button" class="btn btn-outline btn-sm" id="btn-user-excel-template">📄 ${escapeHtml(tr.downloadTemplateBtn)}</button>
-            <label class="btn btn-primary btn-sm" style="cursor:pointer;margin:0">
-              ⬆ ${escapeHtml(tr.uploadExcelBtn)}
-              <input type="file" id="user-excel-upload" accept=".xlsx" style="display:none" />
+            <label class="btn btn-primary btn-sm" style="cursor:${state.userExcelUploading ? "not-allowed" : "pointer"};opacity:${state.userExcelUploading ? "0.65" : "1"};margin:0">
+              ⬆ ${escapeHtml(state.userExcelUploading ? "Checking..." : tr.uploadExcelBtn)}
+              <input type="file" id="user-excel-upload" accept=".xlsx" ${state.userExcelUploading ? "disabled" : ""} style="display:none" />
             </label>
           </div>
         </div>
@@ -2263,9 +2269,9 @@
               <option value="verified" ${state.adminExcelDefaultStatus === "verified" ? "selected" : ""}>${escapeHtml(tr.statuses.verified)}</option>
               <option value="pending" ${state.adminExcelDefaultStatus === "pending" ? "selected" : ""}>${escapeHtml(tr.statuses.pending)}</option>
             </select>
-            <label class="btn btn-primary btn-sm" style="cursor:pointer;margin:0">
-              ⬆ ${escapeHtml(tr.uploadExcelBtn)}
-              <input type="file" id="admin-excel-upload" accept=".xlsx" style="display:none" />
+            <label class="btn btn-primary btn-sm" style="cursor:${state.adminExcelUploading ? "not-allowed" : "pointer"};opacity:${state.adminExcelUploading ? "0.65" : "1"};margin:0">
+              ⬆ ${escapeHtml(state.adminExcelUploading ? "Checking..." : tr.uploadExcelBtn)}
+              <input type="file" id="admin-excel-upload" accept=".xlsx" ${state.adminExcelUploading ? "disabled" : ""} style="display:none" />
             </label>
           </div>
         </div>
@@ -3740,6 +3746,10 @@
     }
     if (e.target.id === "admin-excel-upload" || e.target.id === "user-excel-upload") {
       const isAdminUpload = e.target.id === "admin-excel-upload";
+      if ((isAdminUpload && state.adminExcelUploading) || (!isAdminUpload && state.userExcelUploading)) {
+        e.target.value = "";
+        return;
+      }
       const file = e.target.files?.[0];
       if (!file) return;
       const setBanner = (banner) => {
@@ -3758,6 +3768,8 @@
         e.target.value = "";
         return;
       }
+      if (isAdminUpload) state.adminExcelUploading = true;
+      else state.userExcelUploading = true;
       setBanner({ summary: `Uploading "${file.name}" and checking for duplicates... Please wait.`, errorCount: 0, errors: [] });
       showToast("Uploading Excel file...");
       try {
@@ -3781,6 +3793,13 @@
         });
         showToast(err.message || "Excel upload failed.");
       } finally {
+        if (isAdminUpload) {
+          state.adminExcelUploading = false;
+          if (state.tab === "admin") renderAdmin();
+        } else {
+          state.userExcelUploading = false;
+          if (state.tab === "submit") renderSubmit();
+        }
         e.target.value = "";
       }
       return;
