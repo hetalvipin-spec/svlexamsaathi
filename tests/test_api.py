@@ -1424,6 +1424,151 @@ class SvlexamsaathiApiTestCase(unittest.TestCase):
             self._req("DELETE", f"/api/questions/{q['id']}", token=admin_token)
         self._req("DELETE", f"/api/questions/{q2_id}", token=admin_token)
 
+    def test_20b_admin_excel_strict_duplicate_blocking_and_twisted_allowed(self):
+        import base64
+        import io
+        from openpyxl import Workbook
+
+        admin_token = self._login("admin", "admin123")
+
+        def _upload_rows(rows: list[list]) -> tuple[int, dict]:
+            wb = Workbook()
+            ws = wb.active
+            ws.title = "Questions"
+            ws.append(
+                [
+                    "id", "exam_category", "exam_name", "grade", "subject", "topic",
+                    "qtype", "difficulty", "correct_answer",
+                    "prompt_en", "option_a_en", "option_b_en", "option_c_en", "option_d_en",
+                    "prompt_hi", "option_a_hi", "option_b_hi", "option_c_hi", "option_d_hi",
+                    "status", "explanation_en",
+                ]
+            )
+            for r in rows:
+                ws.append(r)
+            buf = io.BytesIO()
+            wb.save(buf)
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            return self._req(
+                "POST",
+                "/api/admin/questions/import-excel",
+                {"file_base64": b64, "default_status": "verified"},
+                token=admin_token,
+            )
+
+        topic = "Strict Dedup Admin Test"
+        # Seed 2 baseline questions via admin Excel upload (1 EN objective, 1 EN math objective, 1 HI objective)
+        st, init_imp = _upload_rows([
+            ["", "school_exam", "CBSE", "Class 10", "it_402", topic, "objective", "easy", "C",
+             "Which of the following is an open-source operating system? (CBSE 2016)",
+             "Windows 11", "macOS", "Ubuntu Linux", "iOS",
+             "", "", "", "", "", "verified", ""],
+            ["", "school_exam", "CBSE", "Class 9", "math", topic, "objective", "medium", "A",
+             "If x + 1/x = 4, then x² + 1/x² is equal to:",
+             "14", "16", "18", "12",
+             "", "", "", "", "", "verified", ""],
+            ["", "school_exam", "CBSE", "Class 9", "hindi", topic, "objective", "easy", "A",
+             "", "", "", "", "",
+             "संज्ञा के कितने भेद होते हैं?", "तीन", "चार", "पाँच", "छह", "verified", ""],
+        ])
+        self.assertEqual(st, 200)
+        self.assertEqual(init_imp["inserted"], 3)
+        self.assertEqual(init_imp["duplicates_skipped"], 0)
+
+        _, seeded = self._req(
+            "GET",
+            "/api/questions?scope=admin_queue&status=all&topic=Strict+Dedup+Admin+Test",
+            token=admin_token,
+        )
+        os_q = next(q for q in seeded["questions"] if q["subject"] == "it_402")
+        math_q = next(q for q in seeded["questions"] if q["subject"] == "math")
+        os_id = os_q["id"]
+
+        # Upload a batch containing:
+        # 1. Exact duplicate with existing ID (unchanged) -> skipped, NOT updated
+        # 2. Duplicate existing ID repeated in same Excel -> skipped
+        # 3. Trailing exam tag removed + different option text -> blocked as duplicate
+        # 4. Leading numbering + smart quotes + NBSP/ZWSP + punctuation variant -> blocked as duplicate
+        # 5. Hindi prompt with different punctuation (danda/extra spaces) -> blocked as duplicate
+        # 6. Twisted math question (x - 1/x = 4 instead of x + 1/x = 4) -> ALLOWED
+        # 7. Twisted concept question ("NOT") -> ALLOWED
+        # 8. Brand-new fill-in-the-blank + duplicate with longer blank in same file -> 1 inserted, 1 skipped
+        st, batch_imp = _upload_rows([
+            [os_id, "school_exam", "CBSE", "Class 10", "it_402", topic, "objective", "easy", "C",
+             "Which of the following is an open-source operating system? (CBSE 2016)",
+             "Windows 11", "macOS", "Ubuntu Linux", "iOS",
+             "", "", "", "", "", "verified", ""],
+            [os_id, "school_exam", "CBSE", "Class 10", "it_402", "Changed Topic", "objective", "easy", "C",
+             "Which of the following is an open-source operating system? (CBSE 2016)",
+             "Windows 11", "macOS", "Ubuntu Linux", "iOS",
+             "", "", "", "", "", "verified", ""],
+            ["", "school_exam", "CBSE", "Class 10", "it_402", topic, "objective", "easy", "C",
+             "Which of the following is an open-source operating system?",
+             "Windows 11", "macOS", "Linux", "MS-DOS",
+             "", "", "", "", "", "verified", ""],
+            ["", "school_exam", "CBSE", "Class 10", "it_402", topic, "objective", "easy", "C",
+             "Q1.\u200b Which of the following is an open-source\xa0operating system?! [CBSE Board 2024]",
+             "Ubuntu Linux", "Windows 11", "macOS", "iOS",
+             "", "", "", "", "", "verified", ""],
+            ["", "school_exam", "CBSE", "Class 9", "hindi", topic, "objective", "easy", "A",
+             "", "", "", "", "",
+             "1) संज्ञा के कितने भेद होते हैं।", "तीन", "चार", "पाँच", "छह", "verified", ""],
+            ["", "school_exam", "CBSE", "Class 9", "math", topic, "objective", "medium", "C",
+             "If x - 1/x = 4, then x² + 1/x² is equal to:",
+             "14", "16", "18", "12",
+             "", "", "", "", "", "verified", ""],
+            ["", "school_exam", "CBSE", "Class 9", "math", topic, "objective", "medium", "B",
+             "If x + 1/x = 4, then x² + 1/x² is NOT equal to:",
+             "14", "16", "7+7", "2×7",
+             "", "", "", "", "", "verified", ""],
+            ["", "school_exam", "CBSE", "Class 9", "science", topic, "fill_blank", "easy", "Photosynthesis",
+             "Plants make food by ___.", "", "", "", "",
+             "", "", "", "", "", "verified", ""],
+            ["", "school_exam", "CBSE", "Class 9", "science", topic, "fill_blank", "easy", "Photosynthesis",
+             "Plants make food by ______", "", "", "", "",
+             "", "", "", "", "", "verified", ""],
+        ])
+        self.assertEqual(st, 200)
+        self.assertEqual(batch_imp["updated"], 0, batch_imp)
+        self.assertEqual(batch_imp["inserted"], 3, batch_imp)
+        self.assertEqual(batch_imp["duplicates_skipped"], 6, batch_imp)
+
+        # Admin verify endpoint with `updates` creating a duplicate must return 409
+        st, v_dup = self._req(
+            "POST",
+            f"/api/admin/questions/{math_q['id']}/verify",
+            {
+                "action": "verify",
+                "updates": {
+                    "qtype": "objective",
+                    "exam_category": "school_exam",
+                    "exam_name": "CBSE",
+                    "grade": "Class 10",
+                    "subject": "it_402",
+                    "topic": topic,
+                    "difficulty": "easy",
+                    "content_en": {
+                        "prompt": "Which of the following is an open-source operating system?",
+                        "options": ["Windows", "macOS", "Linux", "DOS"],
+                        "correctIndex": 2,
+                        "explanation": "",
+                    },
+                },
+            },
+            token=admin_token,
+        )
+        self.assertEqual(st, 409)
+        self.assertEqual(v_dup["duplicate_id"], os_id)
+
+        # Clean up
+        _, all_created = self._req(
+            "GET",
+            "/api/questions?scope=admin_queue&status=all&topic=Strict+Dedup+Admin+Test",
+            token=admin_token,
+        )
+        for q in all_created["questions"]:
+            self._req("DELETE", f"/api/questions/{q['id']}", token=admin_token)
+
     def test_21_exam_history_user_isolation_and_admin_only_delete(self):
         admin_token = self._login("admin", "admin123")
         s1_token = self._login("student1", "student123")
@@ -1865,7 +2010,7 @@ class SvlexamsaathiApiTestCase(unittest.TestCase):
         )
         self.assertEqual(st, 409)
 
-        # 7. Admin Excel import merges new class on duplicate and preserves multi-class on export
+        # 7. Admin Excel import strictly rejects cross-class duplicates (no merge/update) and preserves multi-class on export
         wb = Workbook()
         ws = wb.active
         ws.title = "Questions"
@@ -1883,14 +2028,15 @@ class SvlexamsaathiApiTestCase(unittest.TestCase):
             token=admin_token,
         )
         self.assertEqual(st, 200)
-        self.assertEqual(imp["classes_merged"], 1)
-        self.assertEqual(imp["updated"], 1)
+        self.assertEqual(imp["classes_merged"], 0)
+        self.assertEqual(imp["updated"], 0)
+        self.assertEqual(imp["duplicates_skipped"], 1)
         self.assertEqual(imp["inserted"], 1)
 
         st, check_tri = self._req("GET", f"/api/questions?scope=verified&topic=MultiClass+Guard", token=admin_token)
         self.assertEqual(st, 200)
         by_id = {q["id"]: q for q in check_tri["questions"]}
-        self.assertEqual(by_id[q_tri_id]["grade"], "Class 6, Class 7, Class 8, Class 9, Class 10")
+        self.assertEqual(by_id[q_tri_id]["grade"], "Class 6, Class 7, Class 8")
 
         # Export Excel and confirm multi-class string is preserved
         req = urllib.request.Request(
@@ -1905,7 +2051,7 @@ class SvlexamsaathiApiTestCase(unittest.TestCase):
         grade_idx = headers.index("grade")
         exported_grades = {r[grade_idx] for r in exp_ws.iter_rows(min_row=2, values_only=True) if r[grade_idx]}
         self.assertIn(", ".join(ten_classes), exported_grades)
-        self.assertIn("Class 6, Class 7, Class 8, Class 9, Class 10", exported_grades)
+        self.assertIn("Class 6, Class 7, Class 8", exported_grades)
         self.assertIn("Class 5, Class 6, Class 7", exported_grades)
 
         # Clean up
