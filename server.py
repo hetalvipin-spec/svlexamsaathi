@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import gzip
 import hashlib
 import json
 import mimetypes
@@ -69,6 +70,39 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_BODY_BYTES = 1024 * 1024
 MAX_EXCEL_IMPORT_BYTES = 16 * 1024 * 1024
 MAX_SYNC_IMPORT_BYTES = 32 * 1024 * 1024
+
+_COMPRESSIBLE_PREFIXES = ("text/", "application/json", "application/javascript", "application/manifest+json", "image/svg+xml")
+_STATIC_CACHE_LOCK = threading.Lock()
+_STATIC_CACHE: dict[str, tuple[int, int, bytes, bytes | None, str, str]] = {}
+_READ_CACHE_LOCK = threading.Lock()
+_READ_CACHE_TTL_SEC = 30.0
+_READ_CACHE: dict[tuple, tuple[float, dict]] = {}
+
+
+def invalidate_read_cache() -> None:
+    """Clear short-TTL cached catalog/stats payloads after any write mutation."""
+    with _READ_CACHE_LOCK:
+        _READ_CACHE.clear()
+
+
+def _get_cached_read(key: tuple) -> dict | None:
+    now = time.monotonic()
+    with _READ_CACHE_LOCK:
+        entry = _READ_CACHE.get(key)
+        if entry is None:
+            return None
+        expires_at, payload = entry
+        if now >= expires_at:
+            del _READ_CACHE[key]
+            return None
+        return payload
+
+
+def _set_cached_read(key: tuple, payload: dict) -> None:
+    with _READ_CACHE_LOCK:
+        if len(_READ_CACHE) > 64:
+            _READ_CACHE.clear()
+        _READ_CACHE[key] = (time.monotonic() + _READ_CACHE_TTL_SEC, payload)
 
 
 def _decode_json_col(val):
@@ -402,10 +436,23 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Sync-Key")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 
+    def _accepts_gzip(self) -> bool:
+        return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+
     def _send_json(self, status: int, payload: dict | list) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        raw_body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        use_gzip = False
+        body = raw_body
+        if len(raw_body) >= 512 and self._accepts_gzip():
+            compressed = gzip.compress(raw_body, compresslevel=5)
+            if len(compressed) < len(raw_body):
+                body = compressed
+                use_gzip = True
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
         self.send_header("Pragma", "no-cache")
@@ -505,6 +552,7 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path.startswith("/api/"):
             self._handle_api_post(parsed)
+            invalidate_read_cache()
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
 
@@ -512,6 +560,7 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path.startswith("/api/"):
             self._handle_api_put(parsed)
+            invalidate_read_cache()
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
 
@@ -519,6 +568,7 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path.startswith("/api/"):
             self._handle_api_patch(parsed)
+            invalidate_read_cache()
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
 
@@ -526,34 +576,75 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path.startswith("/api/"):
             self._handle_api_delete(parsed)
+            invalidate_read_cache()
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
 
     def _serve_static(self, req_path: str) -> None:
         if req_path in {"", "/"}:
             req_path = "/index.html"
+        has_version = "v=" in (urlparse(self.path).query or "")
         safe_rel = req_path.lstrip("/")
         target = (STATIC_DIR / safe_rel).resolve()
         if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
             target = STATIC_DIR / "index.html"
-        mime_type, _ = mimetypes.guess_type(str(target))
-        if target.suffix == ".json":
-            mime_type = "application/manifest+json; charset=utf-8"
-        elif target.suffix == ".js":
-            mime_type = "application/javascript; charset=utf-8"
-        elif target.suffix == ".css":
-            mime_type = "text/css; charset=utf-8"
-        elif target.suffix == ".svg":
-            mime_type = "image/svg+xml"
-        elif target.suffix == ".html":
-            mime_type = "text/html; charset=utf-8"
-        data = target.read_bytes()
+            has_version = False
+        cache_key = str(target)
+        stat = target.stat()
+        mtime_ns = stat.st_mtime_ns
+        file_size = stat.st_size
+        with _STATIC_CACHE_LOCK:
+            cached = _STATIC_CACHE.get(cache_key)
+        if cached and cached[0] == mtime_ns and cached[1] == file_size:
+            _, _, raw_data, gz_data, etag, mime_type = cached
+        else:
+            mime_type, _ = mimetypes.guess_type(cache_key)
+            if target.suffix == ".json":
+                mime_type = "application/manifest+json; charset=utf-8"
+            elif target.suffix == ".js":
+                mime_type = "application/javascript; charset=utf-8"
+            elif target.suffix == ".css":
+                mime_type = "text/css; charset=utf-8"
+            elif target.suffix == ".svg":
+                mime_type = "image/svg+xml"
+            elif target.suffix == ".html":
+                mime_type = "text/html; charset=utf-8"
+            mime_type = mime_type or "application/octet-stream"
+            raw_data = target.read_bytes()
+            gz_data = None
+            if len(raw_data) >= 512 and mime_type.startswith(_COMPRESSIBLE_PREFIXES):
+                comp = gzip.compress(raw_data, compresslevel=6)
+                if len(comp) < len(raw_data):
+                    gz_data = comp
+            etag = f'"{hashlib.sha256(raw_data).hexdigest()[:16]}"'
+            with _STATIC_CACHE_LOCK:
+                _STATIC_CACHE[cache_key] = (mtime_ns, file_size, raw_data, gz_data, etag, mime_type)
+
+        if target.name in {"index.html", "sw.js"}:
+            cache_control = "no-cache"
+        elif has_version:
+            cache_control = "public, max-age=604800"
+        else:
+            cache_control = "public, max-age=300"
+
+        if_none_match = (self.headers.get("If-None-Match") or "").strip()
+        if if_none_match and (if_none_match == etag or if_none_match == "*"):
+            self.send_response(HTTPStatus.NOT_MODIFIED)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_control)
+            self.end_headers()
+            return
+
+        use_gzip = gz_data is not None and self._accepts_gzip()
+        data = gz_data if use_gzip else raw_data
         self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", mime_type or "application/octet-stream")
+        self.send_header("Content-Type", mime_type)
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache_control)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-        self.send_header("Pragma", "no-cache")
-        self.send_header("Expires", "0")
         self.end_headers()
         self.wfile.write(data)
 
@@ -643,6 +734,11 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         """Return verified question hierarchy for Mock Test selectors (scoped to class for students)."""
         user = self._current_user(conn)
         class_lock = _effective_class_lock(user)
+        cache_key = ("catalog", self.cfg.db_backend, str(self.cfg.sqlite_path), class_lock.lower() if class_lock else "")
+        cached = _get_cached_read(cache_key)
+        if cached is not None:
+            self._send_json(HTTPStatus.OK, cached)
+            return
         where_sql = "WHERE status = 'verified'"
         params: list = []
         if class_lock:
@@ -708,7 +804,9 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                         "cnt": cnt,
                     }
         items = [merged[k] for k in sorted(merged.keys())]
-        self._send_json(HTTPStatus.OK, {"items": items})
+        payload = {"items": items}
+        _set_cached_read(cache_key, payload)
+        self._send_json(HTTPStatus.OK, payload)
 
     def _query_questions(self, conn: DbConnection, qs: dict, forced_scope: str | None = None) -> list[dict] | None:
         scope = (forced_scope or qs.get("scope", ["verified"])[0] or "verified").lower()
@@ -867,43 +965,60 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
     def _get_stats(self, conn: DbConnection) -> None:
         user = self._current_user(conn)
         class_lock = _effective_class_lock(user)
-        v_where = "WHERE status = 'verified'"
-        v_params: list = []
-        if class_lock:
-            g_sql, g_params = _grade_match_sql("grade", class_lock)
-            v_where += f" AND {g_sql}"
-            v_params.extend(g_params)
+        base_cache_key = ("stats_base", self.cfg.db_backend, str(self.cfg.sqlite_path), class_lock.lower() if class_lock else "")
+        cached_base = _get_cached_read(base_cache_key)
+        if cached_base is not None:
+            result: dict = {
+                "total_verified": cached_base["total_verified"],
+                "photo_questions": cached_base["photo_questions"],
+                "by_type": dict(cached_base["by_type"]),
+                "by_exam": dict(cached_base["by_exam"]),
+            }
+        else:
+            v_where = "WHERE status = 'verified'"
+            v_params: list = []
+            if class_lock:
+                g_sql, g_params = _grade_match_sql("grade", class_lock)
+                v_where += f" AND {g_sql}"
+                v_params.extend(g_params)
 
-        verified_rows = conn.execute(
-            f"SELECT qtype, COUNT(*) AS cnt FROM questions {v_where} GROUP BY qtype",
-            v_params,
-        ).fetchall()
-        by_type = {r["qtype"]: int(r["cnt"]) for r in verified_rows}
-        total_verified = sum(by_type.values())
+            verified_rows = conn.execute(
+                f"SELECT qtype, COUNT(*) AS cnt FROM questions {v_where} GROUP BY qtype",
+                v_params,
+            ).fetchall()
+            by_type = {r["qtype"]: int(r["cnt"]) for r in verified_rows}
+            total_verified = sum(by_type.values())
 
-        by_exam_rows = conn.execute(
-            f"SELECT exam_name, COUNT(*) AS cnt FROM questions {v_where} GROUP BY exam_name ORDER BY cnt DESC",
-            v_params,
-        ).fetchall()
-        by_exam = {r["exam_name"]: int(r["cnt"]) for r in by_exam_rows}
+            by_exam_rows = conn.execute(
+                f"SELECT exam_name, COUNT(*) AS cnt FROM questions {v_where} GROUP BY exam_name ORDER BY cnt DESC",
+                v_params,
+            ).fetchall()
+            by_exam = {r["exam_name"]: int(r["cnt"]) for r in by_exam_rows}
 
-        photo_row = conn.execute(
-            f"SELECT COUNT(*) AS cnt FROM questions {v_where} AND image_data IS NOT NULL AND image_data != ''",
-            v_params,
-        ).fetchone()
+            photo_row = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM questions {v_where} AND image_data IS NOT NULL AND image_data != ''",
+                v_params,
+            ).fetchone()
 
-        result: dict = {
-            "total_verified": total_verified,
-            "photo_questions": int(photo_row["cnt"]) if photo_row else 0,
-            "by_type": {
-                "objective": by_type.get("objective", 0),
-                "true_false": by_type.get("true_false", 0),
-                "one_word": by_type.get("one_word", 0),
-                "matching": by_type.get("matching", 0),
-                "fill_blank": by_type.get("fill_blank", 0),
-            },
-            "by_exam": by_exam,
-        }
+            base_payload: dict = {
+                "total_verified": total_verified,
+                "photo_questions": int(photo_row["cnt"]) if photo_row else 0,
+                "by_type": {
+                    "objective": by_type.get("objective", 0),
+                    "true_false": by_type.get("true_false", 0),
+                    "one_word": by_type.get("one_word", 0),
+                    "matching": by_type.get("matching", 0),
+                    "fill_blank": by_type.get("fill_blank", 0),
+                },
+                "by_exam": by_exam,
+            }
+            _set_cached_read(base_cache_key, base_payload)
+            result = {
+                "total_verified": base_payload["total_verified"],
+                "photo_questions": base_payload["photo_questions"],
+                "by_type": dict(base_payload["by_type"]),
+                "by_exam": dict(base_payload["by_exam"]),
+            }
 
         if user:
             att = conn.execute(

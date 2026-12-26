@@ -2,8 +2,10 @@
 
 import json
 import os
+import queue
 import re
 import sqlite3
+import threading
 import uuid
 from pathlib import Path
 
@@ -26,6 +28,63 @@ except ImportError:  # pragma: no cover
     dict_row = None
 
 _PG_ID_TABLES = {"users", "otp_codes", "questions", "attempts", "mock_tests", "mock_test_answers", "sync_tombstones"}
+_PG_POOL_MAX_IDLE = 8
+_pg_pools_lock = threading.Lock()
+_pg_pools: dict[str, queue.LifoQueue] = {}
+
+
+def _get_pg_pool(dsn: str) -> queue.LifoQueue:
+    with _pg_pools_lock:
+        pool = _pg_pools.get(dsn)
+        if pool is None:
+            pool = queue.LifoQueue(maxsize=_PG_POOL_MAX_IDLE)
+            _pg_pools[dsn] = pool
+        return pool
+
+
+def _acquire_pg_connection(dsn: str):
+    pool = _get_pg_pool(dsn)
+    while True:
+        try:
+            raw_conn = pool.get_nowait()
+        except queue.Empty:
+            return psycopg.connect(dsn, row_factory=dict_row, connect_timeout=10)
+        try:
+            if getattr(raw_conn, "closed", False) or getattr(raw_conn, "broken", False):
+                try:
+                    raw_conn.close()
+                except Exception:
+                    pass
+                continue
+            raw_conn.rollback()
+            return raw_conn
+        except Exception:
+            try:
+                raw_conn.close()
+            except Exception:
+                pass
+
+
+def _release_pg_connection(dsn: str, raw_conn) -> None:
+    try:
+        if getattr(raw_conn, "closed", False) or getattr(raw_conn, "broken", False):
+            raw_conn.close()
+            return
+        raw_conn.rollback()
+    except Exception:
+        try:
+            raw_conn.close()
+        except Exception:
+            pass
+        return
+    pool = _get_pg_pool(dsn)
+    try:
+        pool.put_nowait(raw_conn)
+    except queue.Full:
+        try:
+            raw_conn.close()
+        except Exception:
+            pass
 
 
 class DbCursor:
@@ -58,9 +117,11 @@ class DbCursor:
 class DbConnection:
     """Unified connection wrapper translating '?' placeholders to '%s' when running on MySQL or PostgreSQL."""
 
-    def __init__(self, raw_conn, backend: str):
+    def __init__(self, raw_conn, backend: str, pool_dsn: str | None = None):
         self.raw = raw_conn
         self.backend = backend
+        self._pool_dsn = pool_dsn
+        self._closed = False
 
     def execute(self, sql: str, params: tuple | list = ()) -> DbCursor:
         if self.backend == "mysql":
@@ -88,6 +149,12 @@ class DbConnection:
         self.raw.commit()
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self.backend == "postgres" and self._pool_dsn:
+            _release_pg_connection(self._pool_dsn, self.raw)
+            return
         self.raw.close()
 
 
@@ -117,8 +184,8 @@ def get_connection(cfg: AppConfig | None = None) -> DbConnection:
             raise RuntimeError("psycopg is not installed. Run: pip install psycopg[binary]")
         if not cfg.postgres_url:
             raise RuntimeError("DATABASE_URL (or POSTGRES_URL) is required for PostgreSQL backend.")
-        conn = psycopg.connect(cfg.postgres_url, row_factory=dict_row)
-        return DbConnection(conn, "postgres")
+        conn = _acquire_pg_connection(cfg.postgres_url)
+        return DbConnection(conn, "postgres", pool_dsn=cfg.postgres_url)
 
     if mysql is None:
         raise RuntimeError("mysql-connector-python is not installed. Run: pip install mysql-connector-python")
