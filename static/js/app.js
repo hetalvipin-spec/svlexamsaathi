@@ -261,23 +261,89 @@
     await loadAllTabData();
   }
 
-  async function loadAllTabData() {
+  let _loadSeq = 0;
+  let _lastFullLoadAt = 0;
+  let _verifiedQuestionsLoaded = false;
+
+  function isUserTypingOrInExam() {
+    if (state.mockSession) return true;
+    if (els.modalBackdrop && !els.modalBackdrop.classList.contains("hidden")) return true;
+    const active = document.activeElement;
+    if (!active) return false;
+    const tag = active.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+  }
+
+  async function refreshVerifiedQuestionsOnly() {
     try {
-      const [statsRes, catRes, qRes, healthRes] = await Promise.all([
-        ApiClient.stats(),
-        ApiClient.catalog(),
-        ApiClient.listQuestions({
-          scope: "verified",
-          exam_name: state.filters.examName,
-          qtype: state.filters.qtype,
-          subject: state.filters.subject,
-          difficulty: state.filters.difficulty,
-          medium: state.filters.mediumFilter === "mine"
-            ? state.medium
-            : (state.filters.mediumFilter === "all" ? "" : state.filters.mediumFilter)
-        }),
-        ApiClient.health().catch(() => null)
-      ]);
+      const qRes = await ApiClient.listQuestions({
+        scope: "verified",
+        exam_name: state.filters.examName,
+        qtype: state.filters.qtype,
+        subject: state.filters.subject,
+        difficulty: state.filters.difficulty,
+        medium: state.filters.mediumFilter === "mine"
+          ? state.medium
+          : (state.filters.mediumFilter === "all" ? "" : state.filters.mediumFilter)
+      });
+      state.verifiedQuestions = qRes.questions || [];
+      _verifiedQuestionsLoaded = true;
+      if (state.practiceIdx >= state.verifiedQuestions.length) {
+        state.practiceIdx = 0;
+        resetPracticeInteraction();
+      }
+      if (!isUserTypingOrInExam()) render();
+    } catch (err) {
+      showToast(err.message || "Failed to load questions.");
+    }
+  }
+
+  async function refreshStatsOnly() {
+    try {
+      state.stats = await ApiClient.stats();
+      if (!isUserTypingOrInExam() && (state.tab === "mock" || state.tab === "history")) render();
+    } catch {}
+  }
+
+  async function loadAllTabData() {
+    const seq = ++_loadSeq;
+    const currentUser = state.user;
+    const isAdmin = currentUser && currentUser.role === "admin";
+
+    // Fire ALL requests in parallel so there is no 3-step sequential waterfall!
+    const fastPromise = Promise.all([
+      ApiClient.stats(),
+      ApiClient.catalog(),
+      ApiClient.health().catch(() => null)
+    ]);
+
+    const verifiedPromise = ApiClient.listQuestions({
+      scope: "verified",
+      exam_name: state.filters.examName,
+      qtype: state.filters.qtype,
+      subject: state.filters.subject,
+      difficulty: state.filters.difficulty,
+      medium: state.filters.mediumFilter === "mine"
+        ? state.medium
+        : (state.filters.mediumFilter === "all" ? "" : state.filters.mediumFilter)
+    });
+
+    const userPromise = currentUser
+      ? Promise.all([ApiClient.listQuestions({ scope: "mine" }), ApiClient.mockHistory()])
+      : Promise.resolve(null);
+
+    const adminPromise = isAdmin
+      ? Promise.all([
+          ApiClient.listQuestions({ scope: "admin_queue", status: "all" }),
+          ApiClient.adminListUsers(),
+          ApiClient.adminMockHistory()
+        ])
+      : Promise.resolve(null);
+
+    try {
+      // Stage 1: Render UI immediately once lightweight metadata (stats/catalog/health) arrives
+      const [statsRes, catRes, healthRes] = await fastPromise;
+      if (seq !== _loadSeq) return;
       state.connError = null;
       state.stats = statsRes;
       if (healthRes) state.serverInfo = healthRes;
@@ -290,50 +356,47 @@
           state.mockConfig.exam_category = state.catalog[0].exam_category;
         }
       }
+      if (!isUserTypingOrInExam()) render();
+
+      // Stage 2: Finish remaining parallel requests and refresh smoothly
+      const [qRes, userRes, adminRes] = await Promise.all([verifiedPromise, userPromise, adminPromise]);
+      if (seq !== _loadSeq) return;
+
       state.verifiedQuestions = qRes.questions || [];
+      _verifiedQuestionsLoaded = true;
       if (state.practiceIdx >= state.verifiedQuestions.length) {
         state.practiceIdx = 0;
         resetPracticeInteraction();
       }
 
-      if (state.user) {
-        const [mineRes, histRes] = await Promise.all([
-          ApiClient.listQuestions({ scope: "mine" }),
-          ApiClient.mockHistory()
-        ]);
-        state.myQuestions = mineRes.questions || [];
-        state.mockHistory = histRes.history || [];
-        state.mockSummary = histRes.summary || null;
-        if (state.user.role === "admin") {
-          const [adminQRes, adminURes, adminHRes] = await Promise.all([
-            ApiClient.listQuestions({ scope: "admin_queue", status: "all" }),
-            ApiClient.adminListUsers(),
-            ApiClient.adminMockHistory()
-          ]);
-          state.adminQueue = adminQRes.questions || [];
-          state.adminUsers = adminURes.users || [];
-          state.adminHistory = adminHRes.history || [];
-          state.adminHistorySummary = adminHRes.summary || null;
-        } else {
-          state.adminQueue = [];
-          state.adminUsers = [];
-          state.adminHistory = [];
-          state.adminHistorySummary = null;
-        }
+      if (userRes) {
+        state.myQuestions = userRes[0].questions || [];
+        state.mockHistory = userRes[1].history || [];
+        state.mockSummary = userRes[1].summary || null;
       } else {
         state.myQuestions = [];
         state.mockHistory = [];
         state.mockSummary = null;
+      }
+
+      if (adminRes) {
+        state.adminQueue = adminRes[0].questions || [];
+        state.adminUsers = adminRes[1].users || [];
+        state.adminHistory = adminRes[2].history || [];
+        state.adminHistorySummary = adminRes[2].summary || null;
+      } else {
         state.adminQueue = [];
         state.adminUsers = [];
         state.adminHistory = [];
         state.adminHistorySummary = null;
       }
+      _lastFullLoadAt = Date.now();
     } catch (err) {
+      if (seq !== _loadSeq) return;
       state.connError = err.message || "Cannot reach server.";
       showToast(state.connError);
     }
-    render();
+    if (seq === _loadSeq) render();
   }
 
   function setMedium(newMed) {
@@ -2897,8 +2960,13 @@
   async function handleNavClick(e) {
     const btn = e.target.closest("[data-tab]");
     if (!btn) return;
-    state.tab = btn.getAttribute("data-tab");
-    await loadAllTabData();
+    const nextTab = btn.getAttribute("data-tab");
+    state.tab = nextTab;
+    render();
+    const isStale = Date.now() - _lastFullLoadAt > 20000;
+    if (isStale || (nextTab === "practice" && !_verifiedQuestionsLoaded)) {
+      loadAllTabData();
+    }
   }
   els.nav.addEventListener("click", handleNavClick);
   els.desktopNav.addEventListener("click", handleNavClick);
@@ -3232,7 +3300,7 @@
       }
       state.practiceState.checked = true;
       state.practiceState.isCorrect = result;
-      ApiClient.recordAttempt(current.id, result).then(() => loadAllTabData()).catch(() => {});
+      ApiClient.recordAttempt(current.id, result).then(() => refreshStatsOnly()).catch(() => {});
       return;
     }
 
@@ -3842,7 +3910,7 @@
       state.filters.difficulty = "all";
       state.practiceIdx = 0;
       resetPracticeInteraction();
-      await loadAllTabData();
+      await refreshVerifiedQuestionsOnly();
     } else if (e.target.id === "filter-qtype") {
       state.filters.qtype = e.target.value;
       state.filters.subject = "all";
@@ -3850,25 +3918,25 @@
       state.filters.difficulty = "all";
       state.practiceIdx = 0;
       resetPracticeInteraction();
-      await loadAllTabData();
+      await refreshVerifiedQuestionsOnly();
     } else if (e.target.id === "filter-subject") {
       state.filters.subject = e.target.value;
       state.filters.mediumFilter = "all";
       state.filters.difficulty = "all";
       state.practiceIdx = 0;
       resetPracticeInteraction();
-      await loadAllTabData();
+      await refreshVerifiedQuestionsOnly();
     } else if (e.target.id === "filter-medium") {
       state.filters.mediumFilter = e.target.value;
       state.filters.difficulty = "all";
       state.practiceIdx = 0;
       resetPracticeInteraction();
-      await loadAllTabData();
+      await refreshVerifiedQuestionsOnly();
     } else if (e.target.id === "filter-difficulty") {
       state.filters.difficulty = e.target.value;
       state.practiceIdx = 0;
       resetPracticeInteraction();
-      await loadAllTabData();
+      await refreshVerifiedQuestionsOnly();
     }
   });
 
