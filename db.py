@@ -922,8 +922,32 @@ def init_db(cfg: AppConfig | None = None) -> None:
     try:
         _seed_if_empty(conn)
         ensure_sync_uuids(conn)
+        _run_data_migrations(conn)
     finally:
         conn.close()
+
+
+def _run_data_migrations(conn: DbConnection) -> None:
+    """Apply idempotent one-time data migrations tracked in app_meta."""
+    row = conn.execute(
+        "SELECT meta_value FROM app_meta WHERE meta_key = ?",
+        ("migration_nism_va_v1",),
+    ).fetchone()
+    if row is None:
+        now = utc_now_str()
+        conn.execute(
+            """
+            UPDATE questions
+            SET subject = 'V-A', updated_at = ?
+            WHERE LOWER(subject) IN ('mutual_fund_distributors', 'mutual fund distributors', 'v_a', 'v a', 'v-a')
+            """,
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO app_meta (meta_key, meta_value) VALUES (?, ?)",
+            ("migration_nism_va_v1", "done"),
+        )
+        conn.commit()
 
 
 def ensure_sync_uuids(conn: DbConnection) -> int:

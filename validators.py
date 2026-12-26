@@ -338,10 +338,13 @@ def validate_question_payload(payload: dict) -> dict:
     grade = normalize_grade_value(raw_grade, default="All")
     stream = _clean_str(payload.get("stream", "All"), "stream", required=False, max_len=32) or "All"
 
-    raw_subject = _clean_str(payload.get("subject", "gk"), "subject", required=True, max_len=64).lower()
-    subject = re.sub(r"[\s.-]+", "_", raw_subject).strip("_")
-    if not re.fullmatch(r"[a-z0-9_]{2,64}", subject):
-        raise ValidationError("subject must be 2-64 characters using letters, numbers, spaces, or underscores.")
+    raw_subject = _clean_str(payload.get("subject", "gk"), "subject", required=True, max_len=64)
+    if "-" in raw_subject:
+        subject = re.sub(r"\s*-\s*", "-", re.sub(r"\s+", " ", raw_subject)).replace(" ", "_").strip("_-")
+    else:
+        subject = re.sub(r"[\s.]+", "_", raw_subject.lower()).strip("_")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{2,64}", subject):
+        raise ValidationError("subject must be 2-64 characters using letters, numbers, spaces, hyphens, or underscores.")
 
     topic = _clean_str(payload.get("topic", "General"), "topic", required=True, max_len=120)
 

@@ -1374,6 +1374,9 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             if path == "/api/admin/questions/delete-bulk":
                 self._admin_delete_bulk(conn)
                 return
+            if path == "/api/admin/questions/rename-field":
+                self._admin_rename_field(conn)
+                return
             if path == "/api/admin/mock-tests/delete-bulk":
                 self._admin_delete_mock_tests_bulk(conn)
                 return
@@ -2277,6 +2280,115 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             conn.execute(f"DELETE FROM questions WHERE id IN ({placeholders})", chunk)
         conn.commit()
         self._send_json(HTTPStatus.OK, {"ok": True, "deleted_count": existing_count})
+
+    _RENAME_ALLOWED_FIELDS = {
+        "subject": 64,
+        "exam_name": 80,
+        "topic": 120,
+        "state_name": 64,
+        "grade": 255,
+        "stream": 32,
+    }
+
+    def _admin_rename_field(self, conn: DbConnection) -> None:
+        """Bulk find-and-replace metadata field values across questions (admin only)."""
+        admin = self._require_admin(conn)
+        if not admin:
+            return
+        body = self._read_json_body()
+        field = str(body.get("field") or "").strip().lower()
+        if field not in self._RENAME_ALLOWED_FIELDS:
+            raise ValidationError(
+                f"field must be one of: {', '.join(sorted(self._RENAME_ALLOWED_FIELDS))}."
+            )
+        max_len = self._RENAME_ALLOWED_FIELDS[field]
+
+        raw_from = body.get("from_values")
+        if raw_from is None and "from_value" in body:
+            raw_from = [body.get("from_value")]
+        if isinstance(raw_from, str):
+            raw_from = [part.strip() for part in raw_from.split(",") if part.strip()]
+        if not isinstance(raw_from, list) or not raw_from:
+            raise ValidationError("Provide at least one existing value in 'from_values'.")
+
+        from_values: list[str] = []
+        match_keys: list[str] = []
+        seen_keys: set[str] = set()
+        for item in raw_from:
+            cleaned = str(item or "").strip()
+            if not cleaned:
+                continue
+            if len(cleaned) > max_len:
+                raise ValidationError(f"Value '{cleaned[:30]}...' exceeds max length ({max_len}).")
+            from_values.append(cleaned)
+            candidates = [cleaned.lower()]
+            if field == "subject":
+                candidates.append(re.sub(r"[\s.]+", "_", cleaned.lower()).strip("_"))
+                candidates.append(re.sub(r"[_]+", " ", cleaned.lower()).strip())
+                candidates.append(re.sub(r"\s*-\s*", "-", cleaned.lower()))
+            for c in candidates:
+                if c and c not in seen_keys:
+                    seen_keys.add(c)
+                    match_keys.append(c)
+
+        if not match_keys:
+            raise ValidationError("Provide at least one non-empty value to replace.")
+
+        to_value = str(body.get("to_value") or "").strip()
+        if not to_value:
+            raise ValidationError("to_value is required.")
+        if len(to_value) > max_len:
+            raise ValidationError(f"to_value exceeds maximum length ({max_len}).")
+        if field == "subject":
+            if "-" in to_value:
+                to_value = re.sub(r"\s*-\s*", "-", re.sub(r"\s+", " ", to_value)).replace(" ", "_").strip("_-")
+            else:
+                to_value = re.sub(r"\s+", " ", to_value).strip()
+            if not re.fullmatch(r"[A-Za-z0-9_ -]{2,64}", to_value):
+                raise ValidationError(
+                    "New subject must be 2-64 characters using letters, numbers, spaces, hyphens, or underscores."
+                )
+
+        preview_only = bool(body.get("preview_only"))
+        placeholders = ",".join("?" for _ in match_keys)
+        count_row = conn.execute(
+            f"SELECT COUNT(*) AS cnt FROM questions WHERE LOWER({field}) IN ({placeholders})",
+            match_keys,
+        ).fetchone()
+        matching_count = int(count_row["cnt"]) if count_row else 0
+
+        if preview_only:
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "field": field,
+                    "from_values": from_values,
+                    "to_value": to_value,
+                    "matching_count": matching_count,
+                    "updated_count": 0,
+                },
+            )
+            return
+
+        now = utc_now_str()
+        conn.execute(
+            f"UPDATE questions SET {field} = ?, updated_at = ? WHERE LOWER({field}) IN ({placeholders})",
+            [to_value, now, *match_keys],
+        )
+        conn.commit()
+        invalidate_read_cache()
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "field": field,
+                "from_values": from_values,
+                "to_value": to_value,
+                "matching_count": matching_count,
+                "updated_count": matching_count,
+            },
+        )
 
     def _require_admin_history_delete(self, conn: DbConnection) -> dict | None:
         user = self._require_user(conn)
