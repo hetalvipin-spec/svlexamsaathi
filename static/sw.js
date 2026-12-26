@@ -1,8 +1,9 @@
-const CACHE_NAME = "svlexamsaathi-v28";
+const CACHE_NAME = "svlexamsaathi-v30";
 const ASSETS = [
   "/",
   "/index.html",
   "/privacy-policy.html",
+  "/disclaimer.html",
   "/css/styles.css",
   "/js/i18n.js",
   "/js/api.js",
