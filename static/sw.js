@@ -1,14 +1,14 @@
-const CACHE_NAME = "svlexamsaathi-v31";
+const CACHE_NAME = "svlexamsaathi-v32";
 const ASSETS = [
   "/",
   "/index.html",
   "/privacy-policy.html",
   "/disclaimer.html",
-  "/css/styles.css?v=31",
-  "/js/i18n.js?v=31",
-  "/js/api.js?v=31",
-  "/js/components.js?v=31",
-  "/js/app.js?v=31",
+  "/css/styles.css?v=32",
+  "/js/i18n.js?v=32",
+  "/js/api.js?v=32",
+  "/js/components.js?v=32",
+  "/js/app.js?v=32",
   "/assets/icon.svg",
   "/manifest.json"
 ];
