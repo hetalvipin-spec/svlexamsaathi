@@ -98,6 +98,8 @@ window.ApiClient = (() => {
       request("/api/admin/questions/verify-bulk", { method: "POST", body: payload }),
     deleteQuestionsBulk: (payload) =>
       request("/api/admin/questions/delete-bulk", { method: "POST", body: payload }),
+    adminRenameField: (payload) =>
+      request("/api/admin/questions/rename-field", { method: "POST", body: payload }),
     importAdminExcel: (payload) =>
       request("/api/admin/questions/import-excel", { method: "POST", body: payload }),
     importUserExcel: (payload) =>

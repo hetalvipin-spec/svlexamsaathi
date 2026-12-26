@@ -166,6 +166,21 @@ window.ExamComponents = (() => {
       const lowerKey = raw.toLowerCase();
       if (map[lowerKey]) return map[lowerKey];
     }
+    if (raw.includes("-")) {
+      return raw
+        .replace(/_/g, " ")
+        .replace(/\s*-\s*/g, "-")
+        .trim()
+        .split("-")
+        .map((seg) =>
+          seg
+            .trim()
+            .split(/\s+/)
+            .map((w) => (w ? w.charAt(0).toUpperCase() + w.slice(1) : ""))
+            .join(" ")
+        )
+        .join("-");
+    }
     return raw
       .replace(/_/g, " ")
       .replace(/\s+/g, " ")

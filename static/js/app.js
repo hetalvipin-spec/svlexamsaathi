@@ -2350,6 +2350,7 @@
       ${ephemeralWarningHtml}
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
         <button type="button" class="btn btn-primary" id="btn-admin-add-q">${escapeHtml(tr.adminAddQuestionBtn)}</button>
+        <button type="button" class="btn btn-outline" id="btn-admin-rename-field" ${state.adminQueue.length === 0 ? "disabled" : ""}>✎ Rename / Replace Field</button>
       </div>
       ${excelBarHtml}
       <div class="seg-tabs">
@@ -2406,6 +2407,161 @@
   function closeModal() {
     els.modalBackdrop.classList.add("hidden");
     els.modalSheet.innerHTML = "";
+  }
+
+  function openAdminRenameFieldModal(initialField = "subject") {
+    const tr = t();
+    const fieldOptions = [
+      { key: "subject", label: "Subject" },
+      { key: "exam_name", label: "Exam / Board" },
+      { key: "topic", label: "Topic / Chapter" },
+      { key: "state_name", label: "State" },
+      { key: "grade", label: "Class / Grade" },
+      { key: "stream", label: "Stream" }
+    ];
+
+    let selectedField = initialField;
+    let selectedValues = new Set();
+
+    function getCountsForField(fieldKey) {
+      const counts = new Map();
+      for (const q of state.adminQueue) {
+        const val = String(q[fieldKey] || "").trim();
+        if (!val) continue;
+        counts.set(val, (counts.get(val) || 0) + 1);
+      }
+      return Array.from(counts.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+    }
+
+    function displayValueLabel(fieldKey, val) {
+      return fieldKey === "subject" ? formatSubjectLabel(val, tr) : val;
+    }
+
+    function renderRenameContent() {
+      const entries = getCountsForField(selectedField);
+      const listHtml = entries.length
+        ? entries
+            .map(([val, cnt]) => {
+              const checked = selectedValues.has(val) ? "checked" : "";
+              const label = displayValueLabel(selectedField, val);
+              const subNote = label !== val ? ` <span style="color:var(--text-soft);font-size:0.74rem">(${escapeHtml(val)})</span>` : "";
+              return `
+                <label style="display:flex;align-items:center;gap:8px;padding:7px 10px;border:1px solid var(--border);border-radius:10px;cursor:pointer;background:${checked ? "var(--primary-soft)" : "#fff"}">
+                  <input type="checkbox" class="rename-val-cb" value="${escapeHtml(val)}" ${checked} />
+                  <span style="flex:1;font-size:0.86rem;font-weight:600">${escapeHtml(label)}${subNote}</span>
+                  <span class="badge badge-muted">${cnt}</span>
+                </label>`;
+            })
+            .join("")
+        : `<div style="color:var(--text-muted);font-size:0.84rem;padding:8px">No values found in this field.</div>`;
+
+      openModal(`
+        <div class="section-header">
+          <h3 class="section-title">Rename / Replace Field</h3>
+          <button type="button" class="btn btn-outline btn-sm" id="modal-close">✕</button>
+        </div>
+        <p style="margin:0 0 12px;color:var(--text-muted);font-size:0.83rem">
+          Merge or rename one or more existing values across all matching questions in the database.
+        </p>
+        <div class="form-group">
+          <label class="form-label" for="rename-field-select">Field to Edit</label>
+          <select id="rename-field-select" class="input-control">
+            ${fieldOptions.map((f) => `<option value="${f.key}" ${f.key === selectedField ? "selected" : ""}>${escapeHtml(f.label)}</option>`).join("")}
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Select Existing Value(s) to Replace</label>
+          <div style="display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;padding:2px">
+            ${listHtml}
+          </div>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="rename-custom-from">Or type extra value(s) (comma-separated, optional)</label>
+          <input type="text" id="rename-custom-from" class="input-control" placeholder="e.g. Mutual Fund Distributors, V a" />
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="rename-to-value">Replace With (New Value)</label>
+          <input type="text" id="rename-to-value" class="input-control" placeholder="e.g. V-A" />
+        </div>
+        <div id="rename-summary-note" class="info-banner" style="margin:8px 0 12px;font-size:0.82rem">
+          Select value(s) and enter the new value to update.
+        </div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
+          <button type="button" class="btn btn-outline" id="btn-rename-cancel">Cancel</button>
+          <button type="button" class="btn btn-primary" id="btn-rename-apply">Replace in Database</button>
+        </div>
+      `);
+
+      const summaryEl = document.getElementById("rename-summary-note");
+      const updateSummary = () => {
+        const countMap = new Map(entries);
+        let total = 0;
+        selectedValues.forEach((v) => { total += countMap.get(v) || 0; });
+        const customRaw = (document.getElementById("rename-custom-from")?.value || "").trim();
+        const toVal = (document.getElementById("rename-to-value")?.value || "").trim();
+        if (selectedValues.size === 0 && !customRaw) {
+          summaryEl.textContent = "Select value(s) and enter the new value to update.";
+        } else {
+          summaryEl.textContent = `Selected ${selectedValues.size} value(s) (${total} matching question(s))${toVal ? ` → "${toVal}"` : ""}.`;
+        }
+      };
+
+      document.getElementById("rename-field-select")?.addEventListener("change", (ev) => {
+        selectedField = ev.target.value;
+        selectedValues = new Set();
+        renderRenameContent();
+      });
+      els.modalSheet.querySelectorAll(".rename-val-cb").forEach((cb) => {
+        cb.addEventListener("change", (ev) => {
+          if (ev.target.checked) selectedValues.add(ev.target.value);
+          else selectedValues.delete(ev.target.value);
+          ev.target.closest("label").style.background = ev.target.checked ? "var(--primary-soft)" : "#fff";
+          updateSummary();
+        });
+      });
+      document.getElementById("rename-custom-from")?.addEventListener("input", updateSummary);
+      document.getElementById("rename-to-value")?.addEventListener("input", updateSummary);
+      document.getElementById("btn-rename-cancel")?.addEventListener("click", closeModal);
+      document.getElementById("btn-rename-apply")?.addEventListener("click", async () => {
+        const customRaw = (document.getElementById("rename-custom-from")?.value || "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const fromValues = Array.from(new Set([...selectedValues, ...customRaw]));
+        const toValue = (document.getElementById("rename-to-value")?.value || "").trim();
+        if (fromValues.length === 0) {
+          showToast("Select or enter at least one value to replace.");
+          return;
+        }
+        if (!toValue) {
+          showToast("Enter the new replacement value.");
+          return;
+        }
+        const applyBtn = document.getElementById("btn-rename-apply");
+        if (applyBtn) {
+          applyBtn.disabled = true;
+          applyBtn.textContent = "Updating...";
+        }
+        try {
+          const res = await ApiClient.adminRenameField({
+            field: selectedField,
+            from_values: fromValues,
+            to_value: toValue
+          });
+          closeModal();
+          showToast(`Updated ${res.updated_count || 0} question(s) to "${res.to_value}".`);
+          await loadAllTabData();
+        } catch (err) {
+          showToast(err.message || "Rename failed.");
+          if (applyBtn) {
+            applyBtn.disabled = false;
+            applyBtn.textContent = "Replace in Database";
+          }
+        }
+      });
+    }
+
+    renderRenameContent();
   }
 
   function openAccountModal() {
@@ -3347,6 +3503,10 @@
     if (e.target.id === "btn-admin-add-q") {
       state.tab = "submit";
       render();
+      return;
+    }
+    if (e.target.id === "btn-admin-rename-field") {
+      openAdminRenameFieldModal("subject");
       return;
     }
     if (e.target.id === "btn-admin-add-user") {
