@@ -10,6 +10,7 @@ import re
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -1717,21 +1718,85 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
     _GENERIC_OBJECTIVE_PROMPTS = frozenset(
         {
             "choose the correct option",
-            "choose the correct option.",
             "choose the correct statement",
-            "choose the correct statement.",
             "which of the following is correct",
-            "which of the following is correct?",
             "find the odd one out",
-            "find the odd one out.",
             "identify the correct statement",
-            "identify the correct statement.",
         }
     )
 
+    _EXAM_SOURCE_TAG_RE = re.compile(
+        r"(?:cbse|gbse|rbse|mpbse|icse|isc|ncert|exemplar|sqp|pyq|board|dwps|rajkot|"
+        r"ssc|upsc|ctet|tet|neet|jee|patwari|gramsevak|tgt|pgt|bank|clerk|pro|"
+        r"picture[- ]based|competency|pattern|maths?\s*041|science\s*086|it\s*402|"
+        r"^\s*(?:19|20)\d{2}(?:\s*[-–—/]\s*(?:(?:19|20)?\d{2}))?\s*$)",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _norm_question_text(cls, val: str | None) -> str:
+        raw = str(val or "")
+        s = unicodedata.normalize("NFC", raw)
+        # Remove invisible zero-width / BOM characters and normalize NBSP
+        s = re.sub(r"[\u200b-\u200f\u202a-\u202e\ufeff]", "", s)
+        s = s.replace("\xa0", " ").strip()
+        if not s:
+            return ""
+        # Strip leading question numbering prefixes (e.g. "Q1.", "Q. 2)", "Question 3:", "1.", "(1)")
+        s = re.sub(
+            r"^(?:(?:q(?:uestion)?\s*\.?\s*\d+|\d+)\s*[\.\)\:\-–—]\s*|\(\s*\d+\s*\)\s*|\[\s*\d+\s*\]\s*)+",
+            "",
+            s,
+            flags=re.IGNORECASE,
+        )
+        # Strip trailing exam/board/school/year tags in () or [] without touching math parentheticals
+        while True:
+            m = re.search(r"\s*([\(\[]([^()\[\]]{2,80})[\)\]])\s*$", s)
+            if m and cls._EXAM_SOURCE_TAG_RE.search(m.group(2)):
+                s = s[: m.start()].rstrip()
+            else:
+                break
+        # Normalize smart quotes and fill-in-the-blank lengths
+        s = s.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
+        s = re.sub(r"_{2,}|\.{3,}|\u2026", " ___ ", s)
+        # Strip harmless prose punctuation while preserving math symbols (+ - − × ÷ = ≠ < > ≤ ≥ % / ^ √ ° ² ³)
+        # and all Devanagari/Gujarati combining marks/matras
+        s = re.sub(r"[\.\?\!\,\;\:\'\"\(\)\[\]\{\}\u0964\u0965\|]+", " ", s)
+        norm = re.sub(r"\s+", " ", s).strip().casefold()
+        if not norm:
+            return re.sub(r"\s+", " ", raw.strip()).casefold()
+        return norm
+
     @staticmethod
-    def _norm_question_text(val: str | None) -> str:
-        return re.sub(r"\s+", " ", (val or "").strip()).casefold()
+    def _question_row_matches_normalized(found: dict, norm: dict, status: str, note: str) -> bool:
+        """Return True if an existing question row is already identical to the incoming normalized payload."""
+        scalar_checks = (
+            ("qtype", norm["qtype"], True),
+            ("exam_category", norm["exam_category"], True),
+            ("exam_name", norm["exam_name"], False),
+            ("state_name", norm["state_name"], False),
+            ("grade", norm["grade"], False),
+            ("stream", norm["stream"], False),
+            ("subject", norm["subject"], True),
+            ("topic", norm["topic"], False),
+            ("difficulty", norm["difficulty"], True),
+            ("status", status, True),
+            ("admin_note", note, False),
+        )
+        for col, expected, lower in scalar_checks:
+            actual = str(found.get(col) or "").strip()
+            exp = str(expected or "").strip()
+            if lower:
+                actual = actual.lower()
+                exp = exp.lower()
+            if actual != exp:
+                return False
+        if (found.get("image_data") or None) != (norm["image_data"] or None):
+            return False
+        for col in ("content_en", "content_hi", "content_gu"):
+            if _decode_json_col(found.get(col)) != norm[col]:
+                return False
+        return True
 
     @classmethod
     def _question_dedup_keys(
@@ -1962,6 +2027,16 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         updates = body.get("updates")
         if updates is not None:
             normalized = validate_question_payload(updates)
+            dup_id = self._find_duplicate_question_id(conn, normalized, exclude_id=question_id)
+            if dup_id is not None:
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {
+                        "error": f"Another question (#{dup_id}) already exists with the same content. Duplicate questions are not stored.",
+                        "duplicate_id": dup_id,
+                    },
+                )
+                return
             conn.execute(
                 """
                 UPDATE questions
@@ -2212,6 +2287,7 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         duplicates_skipped = 0
         errors = list(parse_errors)
         dedup_index = self._build_dedup_index(conn)
+        seen_existing_ids: set[int] = set()
         class_lock = _effective_class_lock(user)
 
         for item in items:
@@ -2224,12 +2300,27 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             verified_at = now if status != "pending" and user["role"] == "admin" else None
             existing_id = item["existing_id"] if allow_admin_updates else None
 
+            if existing_id is not None:
+                if existing_id in seen_existing_ids:
+                    duplicates_skipped += 1
+                    errors.append(
+                        f"Row {item['row_num']}: Duplicate id #{existing_id} repeated in the same Excel file. Not updated."
+                    )
+                    continue
+                seen_existing_ids.add(existing_id)
+
             found = (
-                conn.execute("SELECT id FROM questions WHERE id = ?", (existing_id,)).fetchone()
+                conn.execute("SELECT * FROM questions WHERE id = ?", (existing_id,)).fetchone()
                 if existing_id is not None
                 else None
             )
             if found is not None:
+                if self._question_row_matches_normalized(found, norm, status, note):
+                    duplicates_skipped += 1
+                    errors.append(
+                        f"Row {item['row_num']}: Identical to existing Question #{existing_id} — duplicate skipped, no update performed."
+                    )
+                    continue
                 dup_id = self._find_duplicate_question_id(conn, norm, exclude_id=existing_id, dedup_index=dedup_index)
                 if dup_id is not None:
                     duplicates_skipped += 1
@@ -2283,22 +2374,6 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             else:
                 dup_id = self._find_duplicate_question_id(conn, norm, dedup_index=dedup_index)
                 if dup_id is not None:
-                    if allow_admin_updates:
-                        dup_row = conn.execute("SELECT id, grade FROM questions WHERE id = ?", (dup_id,)).fetchone()
-                        if dup_row is not None:
-                            try:
-                                merged_grade, added_classes, changed = merge_grades(dup_row.get("grade"), norm["grade"])
-                            except ValidationError as exc:
-                                errors.append(f"Row {item['row_num']}: {exc}")
-                                continue
-                            if changed:
-                                conn.execute(
-                                    "UPDATE questions SET grade = ?, updated_at = ? WHERE id = ?",
-                                    (merged_grade, now, dup_id),
-                                )
-                                updated += 1
-                                classes_merged += 1
-                                continue
                     duplicates_skipped += 1
                     errors.append(
                         f"Row {item['row_num']}: Duplicate question — already exists (Question #{dup_id}). Not stored."
