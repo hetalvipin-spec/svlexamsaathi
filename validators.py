@@ -72,6 +72,16 @@ def normalize_medium(val: str, default: str = "en", allow_all: bool = False) -> 
     raise ValidationError("medium must be 'en', 'hi', 'gu', or 'all'." if allow_all else "medium must be 'en', 'hi', or 'gu'.")
 
 
+def normalize_difficulty(val: str, default: str = "all", allow_all: bool = True) -> str:
+    cleaned = (val or default).strip().lower()
+    if allow_all and cleaned in {"", "all"}:
+        return "all"
+    if cleaned in ALLOWED_DIFFICULTIES:
+        return cleaned
+    allowed_msg = "'easy', 'medium', 'hard', or 'all'" if allow_all else "'easy', 'medium', or 'hard'"
+    raise ValidationError(f"difficulty must be {allowed_msg}.")
+
+
 def validate_mobile_number(raw: str, required: bool = True) -> str | None:
     text = str(raw or "").strip()
     if not text:
@@ -402,6 +412,7 @@ def validate_mock_start_payload(payload: dict) -> dict:
 
     subject = _clean_str(payload.get("subject", "all"), "subject", required=False, max_len=64).lower() or "all"
     topic = _clean_str(payload.get("topic", "all"), "topic", required=False, max_len=120) or "all"
+    difficulty = normalize_difficulty(payload.get("difficulty", "all"), default="all", allow_all=True)
 
     num_questions = payload.get("num_questions", 10)
     if not isinstance(num_questions, int) or isinstance(num_questions, bool) or not (1 <= num_questions <= 100):
@@ -416,5 +427,6 @@ def validate_mock_start_payload(payload: dict) -> dict:
         "medium": medium,
         "subject": subject,
         "topic": topic,
+        "difficulty": difficulty,
         "num_questions": num_questions,
     }

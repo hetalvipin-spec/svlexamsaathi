@@ -495,6 +495,9 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/privacy-policy":
             self._serve_static("/privacy-policy.html")
             return
+        if parsed.path in ("/disclaimer", "/terms"):
+            self._serve_static("/disclaimer.html")
+            return
         self._serve_static(parsed.path)
 
     def do_POST(self) -> None:
@@ -958,7 +961,7 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             return
         rows = conn.execute(
             """
-            SELECT id, user_id, exam_category, exam_name, state_name, grade, stream, medium, subject, topic,
+            SELECT id, user_id, exam_category, exam_name, state_name, grade, stream, medium, subject, topic, difficulty,
                    total_questions, marks_per_question, negative_marks_per_wrong, total_marks, score,
                    correct_count, wrong_count, unanswered_count, time_taken_sec,
                    status, started_at, completed_at
@@ -1032,6 +1035,14 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             where_clauses.append("m.exam_category = ?")
             params.append(exam_cat)
 
+        difficulty = (qs.get("difficulty", [""])[0] or "").strip().lower()
+        if difficulty and difficulty != "all":
+            if difficulty not in {"easy", "medium", "hard"}:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid difficulty filter."})
+                return
+            where_clauses.append("m.difficulty = ?")
+            params.append(difficulty)
+
         search = (qs.get("search", [""])[0] or "").strip().lower()
         if search:
             where_clauses.append(
@@ -1040,18 +1051,19 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                 "OR LOWER(COALESCE(m.exam_name, '')) LIKE ? "
                 "OR LOWER(COALESCE(m.subject, '')) LIKE ? "
                 "OR LOWER(COALESCE(m.topic, '')) LIKE ? "
+                "OR LOWER(COALESCE(m.difficulty, '')) LIKE ? "
                 "OR LOWER(COALESCE(m.state_name, '')) LIKE ? "
                 "OR LOWER(COALESCE(m.grade, '')) LIKE ?)"
             )
             like_term = f"%{search}%"
-            params.extend([like_term] * 7)
+            params.extend([like_term] * 8)
 
         where_sql = "WHERE " + " AND ".join(where_clauses)
         rows = conn.execute(
             f"""
             SELECT m.id, m.user_id, u.display_name AS user_display_name, u.username AS user_username,
                    u.role AS user_role,
-                   m.exam_category, m.exam_name, m.state_name, m.grade, m.stream, m.medium, m.subject, m.topic,
+                   m.exam_category, m.exam_name, m.state_name, m.grade, m.stream, m.medium, m.subject, m.topic, m.difficulty,
                    m.total_questions, m.marks_per_question, m.negative_marks_per_wrong, m.total_marks, m.score,
                    m.correct_count, m.wrong_count, m.unanswered_count, m.time_taken_sec,
                    m.status, m.started_at, m.completed_at
@@ -1147,6 +1159,7 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                     "medium": test_row["medium"],
                     "subject": test_row["subject"],
                     "topic": test_row["topic"],
+                    "difficulty": test_row.get("difficulty") or "all",
                     "score": sc,
                     "total_marks": tm,
                     "marks_per_question": int(test_row.get("marks_per_question") or 1),
@@ -2399,6 +2412,7 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
             ("stream", "q.stream"),
             ("subject", "q.subject"),
             ("topic", "q.topic"),
+            ("difficulty", "q.difficulty"),
         ]:
             val = params[key]
             if val and val.lower() != "all":
@@ -2428,7 +2442,7 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         if not rows:
             self._send_json(
                 HTTPStatus.NOT_FOUND,
-                {"error": "No verified questions match the selected exam/board, state, class, stream, medium, subject, or topic."},
+                {"error": "No verified questions match the selected exam/board, state, class, stream, medium, subject, topic, or difficulty."},
             )
             return
 
@@ -2443,10 +2457,10 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
         cur = conn.execute(
             """
             INSERT INTO mock_tests (
-                user_id, exam_category, exam_name, state_name, grade, stream, medium, subject, topic,
+                user_id, exam_category, exam_name, state_name, grade, stream, medium, subject, topic, difficulty,
                 question_ids, total_questions, marks_per_question, negative_marks_per_wrong, total_marks,
                 status, started_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'in_progress', ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'in_progress', ?)
             """,
             (
                 user["id"] if user else None,
@@ -2458,6 +2472,7 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                 params["medium"],
                 params["subject"],
                 params["topic"],
+                params["difficulty"],
                 json.dumps(question_ids),
                 total_q,
                 neg_per_wrong,
@@ -2480,6 +2495,7 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                     "medium": params["medium"],
                     "subject": params["subject"],
                     "topic": params["topic"],
+                    "difficulty": params["difficulty"],
                     "total_questions": total_q,
                     "marks_per_question": 1,
                     "negative_marks_per_wrong": neg_per_wrong,
@@ -2613,6 +2629,7 @@ class ExamRequestHandler(SimpleHTTPRequestHandler):
                     "medium": test_row["medium"],
                     "subject": test_row["subject"],
                     "topic": test_row["topic"],
+                    "difficulty": test_row.get("difficulty") or "all",
                     "score": score,
                     "total_marks": total_marks,
                     "marks_per_question": 1,

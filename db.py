@@ -286,6 +286,7 @@ def _init_mysql_schema(cfg: AppConfig) -> None:
                 medium VARCHAR(16) NOT NULL DEFAULT 'en',
                 subject VARCHAR(64) NOT NULL DEFAULT 'all',
                 topic VARCHAR(120) NOT NULL DEFAULT 'All',
+                difficulty VARCHAR(16) NOT NULL DEFAULT 'all',
                 question_ids JSON NOT NULL,
                 total_questions INT UNSIGNED NOT NULL,
                 marks_per_question INT UNSIGNED NOT NULL DEFAULT 1,
@@ -451,6 +452,8 @@ def _migrate_mysql_schema(cur, db_name: str) -> None:
         cur.execute("ALTER TABLE mock_tests ADD COLUMN state_name VARCHAR(64) NOT NULL DEFAULT 'all' AFTER exam_name")
     if "stream" not in mt_cols:
         cur.execute("ALTER TABLE mock_tests ADD COLUMN stream VARCHAR(32) NOT NULL DEFAULT 'all' AFTER grade")
+    if "difficulty" not in mt_cols:
+        cur.execute("ALTER TABLE mock_tests ADD COLUMN difficulty VARCHAR(16) NOT NULL DEFAULT 'all' AFTER topic")
     if "enum" in mt_cols.get("medium", "").lower():
         cur.execute("ALTER TABLE mock_tests MODIFY COLUMN medium VARCHAR(16) NOT NULL DEFAULT 'en'")
     if "negative_marks_per_wrong" not in mt_cols:
@@ -559,6 +562,7 @@ def _init_sqlite_schema(conn: DbConnection) -> None:
             medium TEXT NOT NULL DEFAULT 'en',
             subject TEXT NOT NULL DEFAULT 'all',
             topic TEXT NOT NULL DEFAULT 'All',
+            difficulty TEXT NOT NULL DEFAULT 'all',
             question_ids TEXT NOT NULL,
             total_questions INTEGER NOT NULL,
             marks_per_question INTEGER NOT NULL DEFAULT 1,
@@ -653,6 +657,7 @@ def _init_sqlite_schema(conn: DbConnection) -> None:
     for col, ddl in [
         ("state_name", "TEXT NOT NULL DEFAULT 'all'"),
         ("stream", "TEXT NOT NULL DEFAULT 'all'"),
+        ("difficulty", "TEXT NOT NULL DEFAULT 'all'"),
         ("negative_marks_per_wrong", "INTEGER NOT NULL DEFAULT 0"),
     ]:
         if col not in mt_cols:
@@ -757,6 +762,7 @@ def _init_postgres_schema(conn: DbConnection) -> None:
             medium VARCHAR(16) NOT NULL DEFAULT 'en',
             subject VARCHAR(64) NOT NULL DEFAULT 'all',
             topic VARCHAR(120) NOT NULL DEFAULT 'All',
+            difficulty VARCHAR(16) NOT NULL DEFAULT 'all',
             question_ids TEXT NOT NULL,
             total_questions INTEGER NOT NULL,
             marks_per_question INTEGER NOT NULL DEFAULT 1,
@@ -826,6 +832,7 @@ def _init_postgres_schema(conn: DbConnection) -> None:
         "ALTER TABLE questions ADD COLUMN IF NOT EXISTS sync_uuid VARCHAR(36)",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_questions_sync_uuid ON questions(sync_uuid)",
         "ALTER TABLE questions ALTER COLUMN grade TYPE VARCHAR(255)",
+        "ALTER TABLE mock_tests ADD COLUMN IF NOT EXISTS difficulty VARCHAR(16) NOT NULL DEFAULT 'all'",
     ]
     for stmt in statements:
         conn.execute(stmt)
