@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS mock_tests (
     medium VARCHAR(16) NOT NULL DEFAULT 'en',
     subject VARCHAR(64) NOT NULL DEFAULT 'all',
     topic VARCHAR(120) NOT NULL DEFAULT 'All',
+    difficulty VARCHAR(16) NOT NULL DEFAULT 'all',
     question_ids JSON NOT NULL,
     total_questions INT UNSIGNED NOT NULL,
     marks_per_question INT UNSIGNED NOT NULL DEFAULT 1,
