@@ -1913,6 +1913,160 @@ class SvlexamsaathiApiTestCase(unittest.TestCase):
             self._req("DELETE", f"/api/questions/{q['id']}", token=admin_token)
         self._req("DELETE", f"/api/admin/users/{s9_uid}", token=admin_token)
 
+    def test_24_difficulty_filter_in_practice_and_mock_test(self):
+        admin_token = self._login("admin", "admin123")
+        student_token = self._login("student1", "student123")
+        created_q_ids = []
+        created_test_ids = []
+
+        try:
+            for diff, prompt in [
+                ("easy", "DifficultyTest Easy: What is 2 + 2?"),
+                ("medium", "DifficultyTest Medium: What is 15 * 4?"),
+                ("hard", "DifficultyTest Hard: What is 17 * 19?"),
+            ]:
+                status, res = self._req(
+                    "POST",
+                    "/api/questions",
+                    {
+                        "qtype": "objective",
+                        "exam_category": "school_exam",
+                        "exam_name": "DiffBoard",
+                        "state_name": "All",
+                        "grade": "Class 10",
+                        "stream": "All",
+                        "subject": "math",
+                        "topic": "DiffTopic",
+                        "difficulty": diff,
+                        "publish_immediately": True,
+                        "content_en": {
+                            "prompt": prompt,
+                            "options": ["Option A", "Option B", "Option C", "Option D"],
+                            "correctIndex": 0,
+                            "explanation": f"Explanation for {diff}",
+                        },
+                    },
+                    token=admin_token,
+                )
+                self.assertEqual(status, 201, res)
+                created_q_ids.append(res["question"]["id"])
+
+            # Practice filter by difficulty
+            for diff in ("easy", "medium", "hard"):
+                st, qres = self._req(
+                    "GET",
+                    f"/api/questions?scope=verified&exam_name=DiffBoard&topic=DiffTopic&difficulty={diff}",
+                    token=student_token,
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(len(qres["questions"]), 1)
+                self.assertEqual(qres["questions"][0]["difficulty"], diff)
+
+            # Invalid difficulty fails validation
+            st, err = self._req(
+                "POST",
+                "/api/mock-tests/start",
+                {
+                    "exam_category": "school_exam",
+                    "exam_name": "DiffBoard",
+                    "difficulty": "impossible",
+                    "num_questions": 5,
+                },
+                token=student_token,
+            )
+            self.assertEqual(st, 400)
+            self.assertIn("difficulty", err["error"].lower())
+
+            # Mock test filtered to 'hard' returns only hard question and records difficulty
+            st, start_hard = self._req(
+                "POST",
+                "/api/mock-tests/start",
+                {
+                    "exam_category": "school_exam",
+                    "exam_name": "DiffBoard",
+                    "grade": "Class 10",
+                    "subject": "math",
+                    "topic": "DiffTopic",
+                    "medium": "en",
+                    "difficulty": "hard",
+                    "num_questions": 10,
+                },
+                token=student_token,
+            )
+            self.assertEqual(st, 201, start_hard)
+            self.assertEqual(start_hard["mock_test"]["difficulty"], "hard")
+            self.assertEqual(len(start_hard["questions"]), 1)
+            self.assertEqual(start_hard["questions"][0]["difficulty"], "hard")
+            hard_tid = start_hard["mock_test"]["id"]
+            created_test_ids.append(hard_tid)
+
+            # Submit hard mock test
+            qid = start_hard["questions"][0]["id"]
+            st, sub_res = self._req(
+                "POST",
+                f"/api/mock-tests/{hard_tid}/submit",
+                {"answers": {str(qid): {"selectedIndex": 0}}, "time_taken_sec": 25},
+                token=student_token,
+            )
+            self.assertEqual(st, 200, sub_res)
+            self.assertEqual(sub_res["result"]["difficulty"], "hard")
+            self.assertEqual(sub_res["result"]["score"], 1)
+
+            # History & detail preserve difficulty
+            st, hist_res = self._req("GET", "/api/mock-tests/history", token=student_token)
+            self.assertEqual(st, 200)
+            matched_hist = [h for h in hist_res["history"] if h["id"] == hard_tid]
+            self.assertEqual(len(matched_hist), 1)
+            self.assertEqual(matched_hist[0]["difficulty"], "hard")
+
+            st, admin_hist = self._req("GET", "/api/admin/mock-tests/history?difficulty=hard", token=admin_token)
+            self.assertEqual(st, 200)
+            self.assertTrue(any(h["id"] == hard_tid for h in admin_hist["history"]))
+
+            st, detail_res = self._req("GET", f"/api/mock-tests/{hard_tid}", token=student_token)
+            self.assertEqual(st, 200)
+            self.assertEqual(detail_res["result"]["difficulty"], "hard")
+
+            # Mock test with 'all' includes all 3 difficulties
+            st, start_all = self._req(
+                "POST",
+                "/api/mock-tests/start",
+                {
+                    "exam_category": "school_exam",
+                    "exam_name": "DiffBoard",
+                    "grade": "Class 10",
+                    "subject": "math",
+                    "topic": "DiffTopic",
+                    "medium": "en",
+                    "difficulty": "all",
+                    "num_questions": 10,
+                },
+                token=student_token,
+            )
+            self.assertEqual(st, 201, start_all)
+            self.assertEqual(start_all["mock_test"]["difficulty"], "all")
+            self.assertEqual({q["difficulty"] for q in start_all["questions"]}, {"easy", "medium", "hard"})
+            created_test_ids.append(start_all["mock_test"]["id"])
+
+            # Mock test with no matching difficulty returns 404
+            st, _ = self._req(
+                "POST",
+                "/api/mock-tests/start",
+                {
+                    "exam_category": "school_exam",
+                    "exam_name": "CBSE",
+                    "difficulty": "hard",
+                    "num_questions": 5,
+                },
+                token=student_token,
+            )
+            self.assertEqual(st, 404)
+        finally:
+            for tid in created_test_ids:
+                self._req("DELETE", f"/api/admin/mock-tests/{tid}", token=admin_token)
+            for qid in created_q_ids:
+                self._req("DELETE", f"/api/questions/{qid}", token=admin_token)
+
 
 class SvlexamsaathiDefaultCatalogTestCase(unittest.TestCase):
     """Verify default DB init never seeds demo exams/students and drop_and_recreate_db resets cleanly."""
