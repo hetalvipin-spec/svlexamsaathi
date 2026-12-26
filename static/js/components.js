@@ -381,6 +381,9 @@ window.ExamComponents = (() => {
     if (q.state_name && q.state_name !== "All") scopeParts.push(q.state_name);
     if (q.grade && q.grade !== "All") scopeParts.push(q.grade);
     if (q.stream && q.stream !== "All") scopeParts.push(q.stream);
+    const diffKey = String(q.difficulty || "medium").toLowerCase();
+    const diffBadgeCls = diffKey === "easy" ? "badge-verified" : (diffKey === "hard" ? "badge-rejected" : "badge-pending");
+    const diffLabel = t.difficulties?.[diffKey] || diffKey;
 
     return `
       <div class="card">
@@ -389,6 +392,7 @@ window.ExamComponents = (() => {
           <span class="badge badge-sky">${escapeHtml(subjLabel)}</span>
           <span class="badge badge-muted">${escapeHtml(q.topic)}</span>
           <span class="badge badge-muted">${escapeHtml(typeLabel)}</span>
+          <span class="badge ${diffBadgeCls}">${escapeHtml(diffLabel)}</span>
           ${q.image_data ? `<span class="badge badge-pending">📷 Photo</span>` : ""}
           <span class="badge badge-verified">+1 Mark</span>
         </div>

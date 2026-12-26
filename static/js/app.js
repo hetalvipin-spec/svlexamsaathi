@@ -85,7 +85,8 @@
       examName: "all",
       qtype: "all",
       subject: "all",
-      mediumFilter: "all"
+      mediumFilter: "all",
+      difficulty: "all"
     },
     practiceIdx: 0,
     practiceState: {},
@@ -98,6 +99,7 @@
       medium: "all",
       subject: "all",
       topic: "all",
+      difficulty: "all",
       num_questions: 10
     },
     mockSession: null,
@@ -106,6 +108,7 @@
 
   const els = {
     main: document.getElementById("app-main"),
+    footer: document.getElementById("app-footer"),
     nav: document.getElementById("bottom-nav"),
     desktopNav: document.getElementById("desktop-nav"),
     appTitle: document.getElementById("app-title"),
@@ -266,6 +269,7 @@
           exam_name: state.filters.examName,
           qtype: state.filters.qtype,
           subject: state.filters.subject,
+          difficulty: state.filters.difficulty,
           medium: state.filters.mediumFilter === "mine"
             ? state.medium
             : (state.filters.mediumFilter === "all" ? "" : state.filters.mediumFilter)
@@ -647,6 +651,10 @@
             <label class="form-label">${escapeHtml(tr.passwordLabel)}</label>
             <input type="password" class="input" name="password" minlength="6" required />
           </div>
+          <label class="consent-check">
+            <input type="checkbox" name="accept_disclaimer" value="1" required />
+            <span>${escapeHtml(tr.agreeDisclaimerPrefix || "I have read and agree to the")} <a href="disclaimer.html" target="_blank" rel="noopener">${escapeHtml(tr.disclaimerLink || "Disclaimer")}</a> &amp; <a href="privacy-policy.html" target="_blank" rel="noopener">${escapeHtml(tr.privacyLink)}</a>.</span>
+          </label>
           <button type="submit" class="btn btn-emerald btn-block">${escapeHtml(tr.verifyRegisterBtn)}</button>
         </form>`;
     } else if (state.authTab === "reset") {
@@ -746,8 +754,10 @@
             </div>
             ${formHtml}
             ${renderServerConfigBlock()}
-            <div style="margin-top:14px;text-align:center">
-              <a href="privacy-policy.html" target="_blank" style="font-size:0.78rem;color:var(--primary);text-decoration:none;font-weight:600">${escapeHtml(tr.privacyLink)}</a>
+            <div class="auth-legal-links">
+              <a href="disclaimer.html" target="_blank" rel="noopener">${escapeHtml(tr.disclaimerLink || "Disclaimer")}</a>
+              <span class="footer-sep" aria-hidden="true">|</span>
+              <a href="privacy-policy.html" target="_blank" rel="noopener">${escapeHtml(tr.privacyLink)}</a>
             </div>
           </section>
         </div>
@@ -801,6 +811,9 @@
       if (upToLevel === "medium") return true;
 
       if (mc.topic !== "all" && item.topic !== mc.topic) return false;
+      if (upToLevel === "topic") return true;
+
+      if (mc.difficulty !== "all" && String(item.difficulty || "").toLowerCase() !== mc.difficulty) return false;
       return true;
     });
   }
@@ -877,6 +890,16 @@
     // Topics strictly available for selected Subject + Medium
     const topicList = orderKnownFirst(getFilteredCatalog("medium").map((x) => x.topic));
     if (mc.topic !== "all" && !topicList.includes(mc.topic)) mc.topic = "all";
+
+    // Difficulties strictly available for selected filters up through Topic
+    const topicRows = getFilteredCatalog("topic");
+    const difficultyCounts = { easy: 0, medium: 0, hard: 0 };
+    topicRows.forEach((row) => {
+      const dk = String(row.difficulty || "").toLowerCase();
+      if (dk in difficultyCounts) difficultyCounts[dk] += Number(row.cnt || 0);
+    });
+    const difficultyList = ["easy", "medium", "hard"].filter((d) => difficultyCounts[d] > 0);
+    if (mc.difficulty !== "all" && !difficultyList.includes(mc.difficulty)) mc.difficulty = "all";
 
     const matchingCount = getFilteredCatalog("all").reduce((accCnt, row) => accCnt + Number(row.cnt || 0), 0);
     if (matchingCount > 0 && (mc.num_questions > matchingCount || mc.num_questions < 1)) {
@@ -1050,12 +1073,21 @@
               </div>
             </div>
 
-            <div class="form-group">
-              <label class="form-label">${escapeHtml(tr.mockTopicLabel)}</label>
-              <select class="select" data-mock-field="topic">
-                <option value="all">${escapeHtml(tr.allTopicsOpt)}</option>
-                ${topicList.map((tp) => `<option value="${escapeHtml(tp)}" ${mc.topic === tp ? "selected" : ""}>${escapeHtml(tp)}</option>`).join("")}
-              </select>
+            <div class="form-row-2">
+              <div class="form-group">
+                <label class="form-label">${escapeHtml(tr.mockTopicLabel)}</label>
+                <select class="select" data-mock-field="topic">
+                  <option value="all">${escapeHtml(tr.allTopicsOpt)}</option>
+                  ${topicList.map((tp) => `<option value="${escapeHtml(tp)}" ${mc.topic === tp ? "selected" : ""}>${escapeHtml(tp)}</option>`).join("")}
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="form-label">${escapeHtml(tr.mockDifficultyLabel || tr.difficultyLabel)}</label>
+                <select class="select" data-mock-field="difficulty">
+                  <option value="all" ${mc.difficulty === "all" ? "selected" : ""}>${escapeHtml(tr.difficulties.all)}</option>
+                  ${difficultyList.map((d) => `<option value="${d}" ${mc.difficulty === d ? "selected" : ""}>${escapeHtml(tr.difficulties[d] || d)} (${difficultyCounts[d]})</option>`).join("")}
+                </select>
+              </div>
             </div>
 
             <div class="form-group">
@@ -1072,6 +1104,7 @@
             <div class="badge-row" style="margin-bottom:10px">
               <span class="badge ${matchingCount > 0 ? "badge-verified" : "badge-rejected"}">${matchingCount} ${escapeHtml(tr.availablePoolMsg)}</span>
               <span class="badge badge-sky">${escapeHtml(tr.totalMarksMsg)}: ${effectiveQCount}</span>
+              ${mc.difficulty !== "all" ? `<span class="badge ${mc.difficulty === "easy" ? "badge-verified" : (mc.difficulty === "hard" ? "badge-rejected" : "badge-pending")}">${escapeHtml(tr.difficulties[mc.difficulty] || mc.difficulty)}</span>` : ""}
               <span class="badge badge-primary">⏱ ${effectiveQCount} min max (1 min / Q)</span>
             </div>
             <div style="font-size:0.78rem;color:var(--text-muted);margin-bottom:12px">
@@ -1146,7 +1179,7 @@
         <div>
           <strong style="font-size:0.9rem">${escapeHtml(ms.info.exam_name === "all" ? tr.navMock : ms.info.exam_name)}</strong>
           <div style="font-size:0.74rem;color:var(--text-soft)">
-            Q ${ms.currentIdx + 1} / ${ms.questions.length} • ${ms.info.total_marks} Marks (${isComp ? "+1 / -1" : "+1 / 0"})
+            Q ${ms.currentIdx + 1} / ${ms.questions.length} • ${ms.info.total_marks} Marks (${isComp ? "+1 / -1" : "+1 / 0"})${ms.info.difficulty && ms.info.difficulty !== "all" ? ` • ${escapeHtml(tr.difficulties[ms.info.difficulty] || ms.info.difficulty)}` : ""}
           </div>
         </div>
         <div class="timer-row">
@@ -1268,6 +1301,7 @@
         <div class="badge-row" style="margin:8px 0 10px">
           <span class="badge ${isComp ? "badge-pending" : "badge-verified"}">${isComp ? "🏆 Competitive (+1/-1)" : "🏫 School (+1/0)"}</span>
           <span class="badge badge-sky">${escapeHtml(medTxt)}</span>
+          ${h.difficulty && h.difficulty !== "all" ? `<span class="badge ${h.difficulty === "easy" ? "badge-verified" : (h.difficulty === "hard" ? "badge-rejected" : "badge-pending")}">${escapeHtml(tr.difficulties[h.difficulty] || h.difficulty)}</span>` : ""}
           ${subParts.map((sp) => `<span class="badge badge-muted">${escapeHtml(sp)}</span>`).join("")}
         </div>
 
@@ -1292,7 +1326,7 @@
     return state.mockHistory.filter((h) => {
       if (cat !== "all" && h.exam_category !== cat) return false;
       if (!q) return true;
-      return [h.exam_name, h.subject, h.topic, h.state_name, h.grade, h.stream, h.medium]
+      return [h.exam_name, h.subject, h.topic, h.state_name, h.grade, h.stream, h.medium, h.difficulty]
         .filter(Boolean)
         .some((v) => String(v).toLowerCase().includes(q));
     });
@@ -1414,11 +1448,14 @@
           const marksTxt = item.marks_awarded > 0 ? `+${item.marks_awarded} Mark` : (item.marks_awarded < 0 ? `${item.marks_awarded} Mark` : (item.answered ? "0 Marks" : tr.skippedLbl));
           const badgeCls = item.is_correct ? "badge-verified" : (item.answered ? "badge-rejected" : "badge-muted");
           const userAnsColor = item.is_correct ? "var(--emerald)" : (item.answered ? "var(--rose)" : "var(--text-soft)");
+          const diffKey = String(q.difficulty || "medium").toLowerCase();
+          const diffBadgeCls = diffKey === "easy" ? "badge-verified" : (diffKey === "hard" ? "badge-rejected" : "badge-pending");
           return `
             <div class="card" style="padding:14px">
               <div class="badge-row" style="margin-bottom:8px">
                 <span class="badge badge-primary">Q${idx + 1}</span>
                 <span class="badge ${badgeCls}">${escapeHtml(marksTxt)}</span>
+                <span class="badge ${diffBadgeCls}">${escapeHtml(tr.difficulties[diffKey] || diffKey)}</span>
                 <span class="badge badge-muted">${escapeHtml(q.topic)}</span>
               </div>
               ${q.image_data ? `<div class="q-image-box"><img src="${escapeHtml(q.image_data)}" alt="Question photo" /></div>` : ""}
@@ -1451,7 +1488,7 @@
             <div style="font-size:0.86rem;font-weight:700;opacity:0.92">${escapeHtml(tr.mockResultTitle)}</div>
             <div class="score-big">${res.score} / ${res.total_marks}</div>
             <div style="font-size:0.85rem;opacity:0.94">
-              ${escapeHtml(tr.marksScored)} • ${res.negative_marks_per_wrong > 0 ? "Competitive (+1 / -1)" : "School (+1 / 0)"}
+              ${escapeHtml(tr.marksScored)} • ${res.negative_marks_per_wrong > 0 ? "Competitive (+1 / -1)" : "School (+1 / 0)"}${res.difficulty && res.difficulty !== "all" ? ` • ${escapeHtml(tr.difficulties[res.difficulty] || res.difficulty)}` : ""}
             </div>
             ${res.user_display_name ? `<div class="badge" style="margin-top:8px;background:rgba(255,255,255,0.22);color:#fff">👤 ${escapeHtml(res.user_display_name)}${res.user_username ? ` (@${escapeHtml(res.user_username)})` : ""}</div>` : ""}
           </div>
@@ -1518,6 +1555,15 @@
     if (state.filters.mediumFilter !== "all" && !practiceMediums.includes(state.filters.mediumFilter)) {
       state.filters.mediumFilter = "all";
     }
+    const practiceDifficulties = orderKnownFirst(
+      practiceSubjectRows
+        .filter((row) => state.filters.mediumFilter === "all" || catalogMatchesMedium(row, state.filters.mediumFilter))
+        .map((row) => row.difficulty),
+      ["easy", "medium", "hard"]
+    );
+    if (state.filters.difficulty !== "all" && !practiceDifficulties.includes(state.filters.difficulty)) {
+      state.filters.difficulty = "all";
+    }
 
     const filtersHtml = `
       <div class="filter-bar">
@@ -1541,6 +1587,12 @@
           <option value="all" ${state.filters.mediumFilter === "all" ? "selected" : ""}>${escapeHtml(tr.allMediums)}</option>
           ${practiceMediums
             .map((med) => `<option value="${med}" ${state.filters.mediumFilter === med ? "selected" : ""}>${escapeHtml(PRACTICE_MEDIUM_LABELS[med] || med.toUpperCase())}</option>`)
+            .join("")}
+        </select>
+        <select class="select-sm" id="filter-difficulty">
+          <option value="all" ${state.filters.difficulty === "all" ? "selected" : ""}>${escapeHtml(tr.difficulties.all)}</option>
+          ${practiceDifficulties
+            .map((d) => `<option value="${d}" ${state.filters.difficulty === d ? "selected" : ""}>${escapeHtml(tr.difficulties[d] || d)}</option>`)
             .join("")}
         </select>
       </div>`;
@@ -1620,6 +1672,7 @@
         <span class="badge badge-primary">+1 Mark</span>
       </div>
       <div class="info-banner">${escapeHtml(tr.submitNotice)}</div>
+      <div class="legal-note-inline">⚠️ ${escapeHtml(tr.copyrightUploadNotice || "Only upload original questions or content you have legal permission to share.")}</div>
       <div class="card" style="background:var(--bg-shell);margin-bottom:12px">
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between">
           <div style="font-size:0.85rem;font-weight:700">📊 Bulk Upload Questions via Excel (.xlsx)</div>
@@ -1984,7 +2037,8 @@
             h.state_name,
             h.grade,
             h.stream,
-            h.medium
+            h.medium,
+            h.difficulty
           ]
             .filter(Boolean)
             .some((v) => String(v).toLowerCase().includes(q));
@@ -2242,9 +2296,25 @@
     `;
   }
 
+  function renderFooter() {
+    if (!els.footer) return;
+    const tr = t();
+    els.footer.innerHTML = `
+      <p class="footer-disclaimer-text">${escapeHtml(tr.disclaimerShortNotice || "Disclaimer: svlexamsaathi is an independent private educational platform and is not affiliated with any government body or exam board.")}</p>
+      <div class="footer-links">
+        <a href="disclaimer.html" target="_blank" rel="noopener">${escapeHtml(tr.disclaimerLink || "Disclaimer")}</a>
+        <span class="footer-sep" aria-hidden="true">|</span>
+        <a href="privacy-policy.html" target="_blank" rel="noopener">${escapeHtml(tr.privacyLink)}</a>
+        <span class="footer-sep" aria-hidden="true">|</span>
+        <span>&copy; 2026 svlexamsaathi</span>
+      </div>
+    `;
+  }
+
   function render() {
     renderHeader();
     renderNavBars();
+    renderFooter();
     if (!state.user) {
       renderWelcome();
       return;
@@ -2319,8 +2389,10 @@
 
       <button type="button" class="btn btn-rose btn-block" id="btn-logout">${escapeHtml(tr.signOut)}</button>
       ${renderServerConfigBlock()}
-      <div style="margin-top:12px;text-align:center">
-        <a href="privacy-policy.html" target="_blank" style="font-size:0.78rem;color:var(--primary)">${escapeHtml(tr.privacyLink)}</a>
+      <div class="auth-legal-links" style="margin-top:12px">
+        <a href="disclaimer.html" target="_blank" rel="noopener">${escapeHtml(tr.disclaimerLink || "Disclaimer")}</a>
+        <span class="footer-sep" aria-hidden="true">|</span>
+        <a href="privacy-policy.html" target="_blank" rel="noopener">${escapeHtml(tr.privacyLink)}</a>
       </div>
     `);
   }
@@ -2923,6 +2995,7 @@
       state.mockConfig.subject = "all";
       state.mockConfig.medium = "all";
       state.mockConfig.topic = "all";
+      state.mockConfig.difficulty = "all";
       renderMock();
       return;
     }
@@ -2940,6 +3013,7 @@
         state.mockConfig.stream = p.stream;
         state.mockConfig.subject = p.subject;
         state.mockConfig.topic = "all";
+        state.mockConfig.difficulty = "all";
         state.mockConfig.num_questions = 10;
         renderMock();
       }
@@ -2975,6 +3049,7 @@
             id: detail.result.mock_test_id,
             exam_name: detail.result.exam_name,
             medium: detail.result.medium,
+            difficulty: detail.result.difficulty || "all",
             total_marks: detail.result.total_marks,
             negative_marks_per_wrong: detail.result.negative_marks_per_wrong
           },
@@ -3486,6 +3561,11 @@
     if (e.target.id === "welcome-register-form") {
       e.preventDefault();
       const payload = Object.fromEntries(new FormData(e.target).entries());
+      if (!payload.accept_disclaimer) {
+        showToast(t().agreeDisclaimerError || "Please accept the Disclaimer & Privacy Policy to register.");
+        return;
+      }
+      delete payload.accept_disclaimer;
       payload.user_category = state.regCategory || "student";
       if (payload.user_category === "student" && !String(payload.student_class || "").trim()) {
         showToast("Please select your class.");
@@ -3715,16 +3795,22 @@
         state.mockConfig.subject = "all";
         state.mockConfig.medium = "all";
         state.mockConfig.topic = "all";
+        state.mockConfig.difficulty = "all";
       } else if (mockField === "grade" || mockField === "state_name") {
         state.mockConfig.stream = "all";
         state.mockConfig.subject = "all";
         state.mockConfig.medium = "all";
         state.mockConfig.topic = "all";
+        state.mockConfig.difficulty = "all";
       } else if (mockField === "stream" || mockField === "subject") {
         state.mockConfig.medium = "all";
         state.mockConfig.topic = "all";
+        state.mockConfig.difficulty = "all";
       } else if (mockField === "medium") {
         state.mockConfig.topic = "all";
+        state.mockConfig.difficulty = "all";
+      } else if (mockField === "topic") {
+        state.mockConfig.difficulty = "all";
       }
       renderMock();
       return;
@@ -3734,6 +3820,7 @@
       state.filters.qtype = "all";
       state.filters.subject = "all";
       state.filters.mediumFilter = "all";
+      state.filters.difficulty = "all";
       state.practiceIdx = 0;
       resetPracticeInteraction();
       await loadAllTabData();
@@ -3741,17 +3828,25 @@
       state.filters.qtype = e.target.value;
       state.filters.subject = "all";
       state.filters.mediumFilter = "all";
+      state.filters.difficulty = "all";
       state.practiceIdx = 0;
       resetPracticeInteraction();
       await loadAllTabData();
     } else if (e.target.id === "filter-subject") {
       state.filters.subject = e.target.value;
       state.filters.mediumFilter = "all";
+      state.filters.difficulty = "all";
       state.practiceIdx = 0;
       resetPracticeInteraction();
       await loadAllTabData();
     } else if (e.target.id === "filter-medium") {
       state.filters.mediumFilter = e.target.value;
+      state.filters.difficulty = "all";
+      state.practiceIdx = 0;
+      resetPracticeInteraction();
+      await loadAllTabData();
+    } else if (e.target.id === "filter-difficulty") {
+      state.filters.difficulty = e.target.value;
       state.practiceIdx = 0;
       resetPracticeInteraction();
       await loadAllTabData();
