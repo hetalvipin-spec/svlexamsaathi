@@ -2213,6 +2213,121 @@ class SvlexamsaathiApiTestCase(unittest.TestCase):
             for qid in created_q_ids:
                 self._req("DELETE", f"/api/questions/{qid}", token=admin_token)
 
+    def test_25_admin_rename_field_and_nism_va_migration(self):
+        from db import get_connection, init_db
+
+        admin_token = self._login("admin", "admin123")
+        student_token = self._login("student1", "student123")
+        created_ids: list[int] = []
+        try:
+            # Create two NISM questions with old subject values + one with V-A directly
+            for idx, subj in enumerate(["mutual_fund_distributors", "v_a", "V-A"]):
+                st, res = self._req(
+                    "POST",
+                    "/api/questions",
+                    {
+                        "qtype": "true_false",
+                        "exam_category": "competitive",
+                        "exam_name": "NISM Rename Test",
+                        "subject": subj,
+                        "topic": "Rename Topic Old",
+                        "difficulty": "easy",
+                        "publish_immediately": True,
+                        "content_en": {
+                            "prompt": f"NISM rename check statement #{idx} is true.",
+                            "correctBool": True,
+                            "explanation": "Test statement.",
+                        },
+                    },
+                    token=admin_token,
+                )
+                self.assertEqual(st, 201, res)
+                created_ids.append(res["question"]["id"])
+                if subj == "V-A":
+                    self.assertEqual(res["question"]["subject"], "V-A")
+
+            # Student cannot call rename-field
+            st, _ = self._req(
+                "POST",
+                "/api/admin/questions/rename-field",
+                {"field": "subject", "from_values": ["Mutual Fund Distributors", "V a"], "to_value": "V-A"},
+                token=student_token,
+            )
+            self.assertEqual(st, 403)
+
+            # Preview mode counts matches without modifying DB
+            st, prev = self._req(
+                "POST",
+                "/api/admin/questions/rename-field",
+                {
+                    "field": "subject",
+                    "from_values": ["Mutual Fund Distributors", "V a"],
+                    "to_value": "V-A",
+                    "preview_only": True,
+                },
+                token=admin_token,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(prev["matching_count"], 2)
+            self.assertEqual(prev["updated_count"], 0)
+
+            # Execute subject merge/rename
+            st, upd = self._req(
+                "POST",
+                "/api/admin/questions/rename-field",
+                {
+                    "field": "subject",
+                    "from_values": ["Mutual Fund Distributors", "V a"],
+                    "to_value": "V-A",
+                },
+                token=admin_token,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(upd["updated_count"], 2)
+
+            # Verify all 3 now have subject == "V-A"
+            st, check = self._req(
+                "GET",
+                "/api/questions?scope=admin_queue&status=all&exam_name=NISM+Rename+Test",
+                token=admin_token,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual({q["subject"] for q in check["questions"]}, {"V-A"})
+
+            # Also verify renaming topic works
+            st, t_upd = self._req(
+                "POST",
+                "/api/admin/questions/rename-field",
+                {"field": "topic", "from_value": "Rename Topic Old", "to_value": "Rename Topic New"},
+                token=admin_token,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(t_upd["updated_count"], 3)
+
+            # Verify one-time migration in init_db is idempotent and does not revert later admin rename
+            st, _ = self._req(
+                "POST",
+                "/api/admin/questions/rename-field",
+                {"field": "subject", "from_value": "V-A", "to_value": "NISM-VA"},
+                token=admin_token,
+            )
+            self.assertEqual(st, 200)
+            init_db(self.cfg)
+            conn = get_connection(self.cfg)
+            try:
+                subjs = {
+                    r["subject"]
+                    for r in conn.execute(
+                        "SELECT subject FROM questions WHERE exam_name = ?", ("NISM Rename Test",)
+                    ).fetchall()
+                }
+            finally:
+                conn.close()
+            self.assertEqual(subjs, {"NISM-VA"})
+        finally:
+            for qid in created_ids:
+                self._req("DELETE", f"/api/questions/{qid}", token=admin_token)
+
 
 class SvlexamsaathiDefaultCatalogTestCase(unittest.TestCase):
     """Verify default DB init never seeds demo exams/students and drop_and_recreate_db resets cleanly."""
