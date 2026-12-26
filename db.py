@@ -949,6 +949,38 @@ def _run_data_migrations(conn: DbConnection) -> None:
         )
         conn.commit()
 
+    row_ip = conn.execute(
+        "SELECT meta_value FROM app_meta WHERE meta_key = ?",
+        ("migration_ip065_svgs_v1",),
+    ).fetchone()
+    if row_ip is None:
+        from ip_diagrams_migration import match_ip_diagram
+
+        now = utc_now_str()
+        ip_rows = conn.execute(
+            "SELECT id, content_en FROM questions WHERE LOWER(subject) = 'ip_065' AND image_data IS NOT NULL AND image_data != ''"
+        ).fetchall()
+        for r in ip_rows:
+            raw_en = r.get("content_en")
+            if not raw_en:
+                continue
+            try:
+                block = raw_en if isinstance(raw_en, dict) else json.loads(raw_en)
+            except Exception:
+                continue
+            prompt_en = str(block.get("prompt") or "") if isinstance(block, dict) else ""
+            new_uri = match_ip_diagram(prompt_en)
+            if new_uri:
+                conn.execute(
+                    "UPDATE questions SET image_data = ?, updated_at = ? WHERE id = ?",
+                    (new_uri, now, r["id"]),
+                )
+        conn.execute(
+            "INSERT INTO app_meta (meta_key, meta_value) VALUES (?, ?)",
+            ("migration_ip065_svgs_v1", "done"),
+        )
+        conn.commit()
+
 
 def ensure_sync_uuids(conn: DbConnection) -> int:
     """Assign sync_uuid and updated_at to any users/questions missing them (e.g. direct SQL inserts)."""
